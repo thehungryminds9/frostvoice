@@ -69,8 +69,10 @@ const LANGUAGES = [
 ];
 
 const DEFAULT_SETTINGS: AppSettings = {
+  provider: 'browser',
+  groqApiKey: '',
   apiKey: '',
-  whisperModel: 'whisper-1',
+  whisperModel: 'whisper-large-v3-turbo',
   vocabRaw: 'vignesh farmer => Vignesh Parmar\nfrost voice => FrostVoice',
 };
 
@@ -178,6 +180,10 @@ export default function FrostVoiceStudio() {
   const lastFinalKeyRef = useRef<string>('');
   const interimTextRef = useRef<string>('');
   const isMobileRef = useRef(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const chunkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const recordStreamRef = useRef<MediaStream | null>(null);
+  const activeChunksRef = useRef<Blob[]>([]);
 
   useEffect(() => {
     const ua = navigator.userAgent || '';
@@ -475,11 +481,144 @@ export default function FrostVoiceStudio() {
     });
   }, [refineText, getCurrentElapsedSec, appendSegment]);
 
+  // Upload a recorded live chunk to /api/transcribe (Groq Whisper Free or OpenAI Whisper)
+  const transcribeLiveChunk = useCallback(
+    async (blob: Blob) => {
+      if (blob.size < 1800) return; // skip tiny/empty silence blobs
+      try {
+        const ext = blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm';
+        const formData = new FormData();
+        formData.append('file', new File([blob], `chunk.${ext}`, { type: blob.type || 'audio/webm' }));
+        formData.append(
+          'model',
+          settings.provider === 'groq' ? (settings.whisperModel.startsWith('whisper-large') ? settings.whisperModel : 'whisper-large-v3-turbo') : settings.whisperModel
+        );
+        formData.append('language', language.split('-')[0] || '');
+
+        const headers: Record<string, string> = {
+          'x-provider': settings.provider === 'groq' ? 'groq' : 'openai',
+        };
+        if (settings.groqApiKey.trim()) headers['x-groq-key'] = settings.groqApiKey.trim();
+        if (settings.apiKey.trim()) headers['x-openai-key'] = settings.apiKey.trim();
+
+        const res = await fetch('/api/transcribe', { method: 'POST', headers, body: formData });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (res.status === 400) {
+            showToast(data.error || 'Add your free Groq API key in Settings.');
+            setSettingsOpen(true);
+            stopRecordingRef.current?.();
+          }
+          return;
+        }
+
+        const text = refineText(String(data.text || ''));
+        if (!text) return;
+        const nowSec = getCurrentElapsedSec();
+        const prevSegs = segmentsRef.current;
+        const prevEnd = prevSegs.length > 0 ? prevSegs[prevSegs.length - 1].endSec : 0;
+        appendSegment({
+          id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          text,
+          startSec: Math.max(prevEnd, Math.max(0, nowSec - 4)),
+          endSec: nowSec,
+          confidence: 0.96,
+          alternatives: [text],
+        });
+      } catch {
+        // Ignore transient network hiccups on single chunks
+      }
+    },
+    [settings.provider, settings.groqApiKey, settings.apiKey, settings.whisperModel, language, refineText, getCurrentElapsedSec, appendSegment, showToast]
+  );
+
+  const stopRecordingRef = useRef<(() => void) | null>(null);
+
+  const stopCloudRecording = useCallback(() => {
+    if (chunkTimerRef.current) {
+      clearTimeout(chunkTimerRef.current);
+      chunkTimerRef.current = null;
+    }
+    const mr = mediaRecorderRef.current;
+    mediaRecorderRef.current = null;
+    if (mr && mr.state !== 'inactive') {
+      try {
+        mr.stop();
+      } catch {
+        // Ignore
+      }
+    }
+    recordStreamRef.current?.getTracks().forEach((t) => t.stop());
+    recordStreamRef.current = null;
+  }, []);
+
+  // Records clean standalone 4s audio chunks so every chunk has a valid container header for Groq/OpenAI Whisper
+  const startCloudChunkLoop = useCallback(async () => {
+    try {
+      if (!recordStreamRef.current) {
+        recordStreamRef.current = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+    } catch {
+      stopRecordingRef.current?.();
+      setStatusKind('error');
+      setStatusLabel('Mic Blocked');
+      showToast('Microphone permission denied. Please allow mic access.');
+      return;
+    }
+
+    const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+      ? 'audio/webm;codecs=opus'
+      : MediaRecorder.isTypeSupported('audio/mp4')
+        ? 'audio/mp4'
+        : '';
+
+    const runCycle = () => {
+      if (!shouldKeepListeningRef.current || isPausedRef.current || !recordStreamRef.current) return;
+      activeChunksRef.current = [];
+      let mr: MediaRecorder;
+      try {
+        mr = mimeType
+          ? new MediaRecorder(recordStreamRef.current, { mimeType })
+          : new MediaRecorder(recordStreamRef.current);
+      } catch {
+        return;
+      }
+      mediaRecorderRef.current = mr;
+
+      mr.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) activeChunksRef.current.push(e.data);
+      };
+
+      mr.onstop = () => {
+        const blob = new Blob(activeChunksRef.current, { type: mr.mimeType || mimeType || 'audio/webm' });
+        activeChunksRef.current = [];
+        void transcribeLiveChunk(blob);
+      };
+
+      mr.start();
+      chunkTimerRef.current = setTimeout(() => {
+        if (mr.state !== 'inactive') {
+          try {
+            mr.stop();
+          } catch {
+            // Ignore
+          }
+        }
+        if (shouldKeepListeningRef.current && !isPausedRef.current) {
+          runCycle();
+        }
+      }, 4200);
+    };
+
+    runCycle();
+  }, [transcribeLiveChunk, showToast]);
+
   const stopRecording = useCallback(() => {
     shouldKeepListeningRef.current = false;
     isRecordingRef.current = false;
     isPausedRef.current = false;
     flushInterim();
+    stopCloudRecording();
     setIsRecording(false);
     setIsPaused(false);
     lastFinalKeyRef.current = '';
@@ -508,7 +647,11 @@ export default function FrostVoiceStudio() {
     setMicLevelLabel('Standby');
     setStatusKind('');
     setStatusLabel('Ready');
-  }, [flushInterim, pauseTimer, stopAudioVisualizer]);
+  }, [flushInterim, stopCloudRecording, pauseTimer, stopAudioVisualizer]);
+
+  useEffect(() => {
+    stopRecordingRef.current = stopRecording;
+  }, [stopRecording]);
 
   // Stable SpeechRecognition factory — flushes interim words on every cycle so Android Chrome never drops speech
   const launchRecognition = useCallback(
@@ -631,9 +774,15 @@ export default function FrostVoiceStudio() {
   );
 
   const startRecording = useCallback(() => {
-    if (!speechSupported) {
-      showToast('Use Chrome, Edge, or Safari for live mic transcription.');
+    const useCloudLive = settings.provider === 'groq' || settings.provider === 'openai';
+
+    if (!useCloudLive && !speechSupported) {
+      showToast('Use Chrome/Edge/Safari, or enable free Groq Whisper in Settings.');
       return;
+    }
+
+    if (useCloudLive && settings.provider === 'groq' && !settings.groqApiKey.trim()) {
+      // Allow server-side GROQ_API_KEY env var to handle it; API route returns clear error if missing
     }
 
     shouldKeepListeningRef.current = true;
@@ -642,16 +791,32 @@ export default function FrostVoiceStudio() {
     setIsRecording(true);
     setIsPaused(false);
     setStatusKind('listening');
-    setStatusLabel('Recording');
+    setStatusLabel(useCloudLive ? (settings.provider === 'groq' ? 'Groq Live' : 'Whisper Live') : 'Recording');
     lastFinalKeyRef.current = '';
 
-    launchRecognition();
     startTimer();
-    startAudioVisualizer();
-  }, [speechSupported, launchRecognition, startTimer, startAudioVisualizer, showToast]);
+    if (useCloudLive) {
+      startMobileAmbientWave();
+      void startCloudChunkLoop();
+    } else {
+      launchRecognition();
+      startAudioVisualizer();
+    }
+  }, [
+    settings.provider,
+    settings.groqApiKey,
+    speechSupported,
+    startTimer,
+    startMobileAmbientWave,
+    startCloudChunkLoop,
+    launchRecognition,
+    startAudioVisualizer,
+    showToast,
+  ]);
 
   const togglePause = useCallback(() => {
     if (!isRecording) return;
+    const useCloudLive = settings.provider === 'groq' || settings.provider === 'openai';
     const nextPaused = !isPaused;
     setIsPaused(nextPaused);
     isPausedRef.current = nextPaused;
@@ -662,6 +827,7 @@ export default function FrostVoiceStudio() {
         restartTimerRef.current = null;
       }
       flushInterim();
+      if (useCloudLive) stopCloudRecording();
       pauseTimer();
       setInterimText('');
       setStatusKind('paused');
@@ -677,10 +843,11 @@ export default function FrostVoiceStudio() {
     } else {
       startTimer();
       setStatusKind('listening');
-      setStatusLabel('Recording');
-      launchRecognition();
+      setStatusLabel(useCloudLive ? (settings.provider === 'groq' ? 'Groq Live' : 'Whisper Live') : 'Recording');
+      if (useCloudLive) void startCloudChunkLoop();
+      else launchRecognition();
     }
-  }, [isRecording, isPaused, flushInterim, pauseTimer, startTimer, launchRecognition]);
+  }, [isRecording, isPaused, settings.provider, flushInterim, stopCloudRecording, pauseTimer, startTimer, startCloudChunkLoop, launchRecognition]);
 
   useEffect(() => {
     if (autoScroll && scrollRef.current) {
@@ -795,6 +962,12 @@ export default function FrostVoiceStudio() {
       formData.append('language', language.split('-')[0] || '');
 
       const headers: Record<string, string> = {};
+      if (settings.provider === 'groq' || settings.groqApiKey.trim()) {
+        headers['x-provider'] = 'groq';
+      } else if (settings.provider === 'openai' || settings.apiKey.trim()) {
+        headers['x-provider'] = 'openai';
+      }
+      if (settings.groqApiKey.trim()) headers['x-groq-key'] = settings.groqApiKey.trim();
       if (settings.apiKey.trim()) headers['x-openai-key'] = settings.apiKey.trim();
 
       const res = await fetch('/api/transcribe', { method: 'POST', headers, body: formData });
@@ -1512,7 +1685,55 @@ export default function FrostVoiceStudio() {
 
             <div className="modal-body">
               <div className="field-group">
-                <label htmlFor="apiKeyInput">OpenAI API Key (Optional — for Audio File Whisper Route)</label>
+                <label htmlFor="providerSelect">Live Transcription Engine</label>
+                <div className="select-wrap inset">
+                  <select
+                    id="providerSelect"
+                    value={draftSettings.provider}
+                    onChange={(e) => {
+                      const next = e.target.value as AppSettings['provider'];
+                      setDraftSettings((d) => ({
+                        ...d,
+                        provider: next,
+                        whisperModel:
+                          next === 'groq'
+                            ? 'whisper-large-v3-turbo'
+                            : next === 'openai'
+                              ? 'whisper-1'
+                              : d.whisperModel,
+                      }));
+                    }}
+                  >
+                    <option value="browser">Browser Speech API (Free · Zero Setup)</option>
+                    <option value="groq">Groq Whisper Free (Best Accuracy · Android &amp; iOS)</option>
+                    <option value="openai">OpenAI Whisper (Paid API Key)</option>
+                  </select>
+                </div>
+                <small className="field-hint">
+                  For <strong>free studio-grade Hindi &amp; English</strong> on phones, select{' '}
+                  <strong>Groq Whisper Free</strong> and paste a free key from <code>console.groq.com</code> (no credit
+                  card required).
+                </small>
+              </div>
+
+              <div className="field-group">
+                <label htmlFor="groqKeyInput">Groq API Key (Free Tier — Recommended)</label>
+                <input
+                  id="groqKeyInput"
+                  type="password"
+                  className="input-field inset"
+                  placeholder="gsk_..."
+                  autoComplete="off"
+                  value={draftSettings.groqApiKey}
+                  onChange={(e) => setDraftSettings((d) => ({ ...d, groqApiKey: e.target.value }))}
+                />
+                <small className="field-hint">
+                  Stored locally in your browser (or set <code>GROQ_API_KEY</code> in Vercel Env Vars).
+                </small>
+              </div>
+
+              <div className="field-group">
+                <label htmlFor="apiKeyInput">OpenAI API Key (Optional)</label>
                 <input
                   id="apiKeyInput"
                   type="password"
@@ -1522,9 +1743,6 @@ export default function FrostVoiceStudio() {
                   value={draftSettings.apiKey}
                   onChange={(e) => setDraftSettings((d) => ({ ...d, apiKey: e.target.value }))}
                 />
-                <small className="field-hint">
-                  Stored locally in your browser only (or set <code>OPENAI_API_KEY</code> in Vercel Env Vars).
-                </small>
               </div>
 
               <div className="field-group">
@@ -1540,9 +1758,11 @@ export default function FrostVoiceStudio() {
                       }))
                     }
                   >
-                    <option value="whisper-1">whisper-1 (Balanced)</option>
-                    <option value="gpt-4o-transcribe">gpt-4o-transcribe (Highest Accuracy)</option>
-                    <option value="gpt-4o-mini-transcribe">gpt-4o-mini-transcribe (Fast)</option>
+                    <option value="whisper-large-v3-turbo">Groq: whisper-large-v3-turbo (Fast &amp; Free)</option>
+                    <option value="whisper-large-v3">Groq: whisper-large-v3 (Max Accuracy)</option>
+                    <option value="whisper-1">OpenAI: whisper-1 (Balanced)</option>
+                    <option value="gpt-4o-transcribe">OpenAI: gpt-4o-transcribe (High Accuracy)</option>
+                    <option value="gpt-4o-mini-transcribe">OpenAI: gpt-4o-mini-transcribe (Fast)</option>
                   </select>
                 </div>
               </div>

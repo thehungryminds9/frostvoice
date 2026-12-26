@@ -17,8 +17,10 @@ export interface SavedSession {
 }
 
 export interface AppSettings {
+  provider: 'browser' | 'groq' | 'openai';
+  groqApiKey: string;
   apiKey: string;
-  whisperModel: 'whisper-1' | 'gpt-4o-transcribe' | 'gpt-4o-mini-transcribe';
+  whisperModel: 'whisper-large-v3-turbo' | 'whisper-large-v3' | 'whisper-1' | 'gpt-4o-transcribe' | 'gpt-4o-mini-transcribe';
   vocabRaw: string;
 }
 
