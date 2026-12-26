@@ -611,7 +611,20 @@ export default function FrostVoiceStudio() {
       try {
         rec.start();
       } catch {
-        // Browser may reject if still releasing previous instance
+        // If browser is still releasing the previous mic handle, retry cleanly so recording never silently dies
+        if (shouldKeepListeningRef.current && !isPausedRef.current) {
+          if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
+          restartTimerRef.current = setTimeout(() => {
+            if (shouldKeepListeningRef.current && !isPausedRef.current) {
+              try {
+                rec.start();
+              } catch {
+                // Retry once more with a fresh instance
+                launchRecognition(langOverride || language);
+              }
+            }
+          }, 300);
+        }
       }
     },
     [language, refineText, getCurrentElapsedSec, appendSegment, flushInterim, stopRecording, showToast]
