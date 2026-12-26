@@ -184,6 +184,9 @@ export default function FrostVoiceStudio() {
   const chunkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recordStreamRef = useRef<MediaStream | null>(null);
   const activeChunksRef = useRef<Blob[]>([]);
+  const chunkSeqRef = useRef(0);
+  const nextCommitSeqRef = useRef(0);
+  const completedChunksRef = useRef<Map<number, string>>(new Map());
 
   useEffect(() => {
     const ua = navigator.userAgent || '';
@@ -481,17 +484,51 @@ export default function FrostVoiceStudio() {
     });
   }, [refineText, getCurrentElapsedSec, appendSegment]);
 
-  // Upload a recorded live chunk to /api/transcribe (Groq Whisper Free or OpenAI Whisper)
+  // Ordered FIFO commit helper so fast parallel chunks never scramble sentence order
+  const commitOrderedChunk = useCallback(
+    (seq: number, text: string) => {
+      completedChunksRef.current.set(seq, text);
+      while (completedChunksRef.current.has(nextCommitSeqRef.current)) {
+        const nextText = completedChunksRef.current.get(nextCommitSeqRef.current) || '';
+        completedChunksRef.current.delete(nextCommitSeqRef.current);
+        nextCommitSeqRef.current++;
+        if (nextText) {
+          const nowSec = getCurrentElapsedSec();
+          const prevSegs = segmentsRef.current;
+          const prevEnd = prevSegs.length > 0 ? prevSegs[prevSegs.length - 1].endSec : 0;
+          appendSegment({
+            id: `${Date.now()}_${seq}`,
+            text: nextText,
+            startSec: Math.max(prevEnd, Math.max(0, nowSec - 2.2)),
+            endSec: nowSec,
+            confidence: 0.97,
+            alternatives: [nextText],
+          });
+        }
+      }
+    },
+    [getCurrentElapsedSec, appendSegment]
+  );
+
+  // Upload a recorded live chunk to /api/transcribe (fast parallel upload + ordered FIFO commit)
   const transcribeLiveChunk = useCallback(
-    async (blob: Blob) => {
-      if (blob.size < 1800) return; // skip tiny/empty silence blobs
+    async (blob: Blob, seq: number) => {
+      if (blob.size < 1400) {
+        commitOrderedChunk(seq, '');
+        return;
+      }
+      setInterimText('Transcribing…');
       try {
         const ext = blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm';
         const formData = new FormData();
-        formData.append('file', new File([blob], `chunk.${ext}`, { type: blob.type || 'audio/webm' }));
+        formData.append('file', new File([blob], `c_${seq}.${ext}`, { type: blob.type || 'audio/webm' }));
         formData.append(
           'model',
-          settings.provider === 'groq' ? (settings.whisperModel.startsWith('whisper-large') ? settings.whisperModel : 'whisper-large-v3-turbo') : settings.whisperModel
+          settings.provider === 'groq'
+            ? settings.whisperModel.startsWith('whisper-large')
+              ? settings.whisperModel
+              : 'whisper-large-v3-turbo'
+            : settings.whisperModel
         );
         formData.append('language', language.split('-')[0] || '');
 
@@ -504,32 +541,37 @@ export default function FrostVoiceStudio() {
         const res = await fetch('/api/transcribe', { method: 'POST', headers, body: formData });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
+          commitOrderedChunk(seq, '');
           if (res.status === 400) {
             showToast(data.error || 'Add your free Groq API key in Settings.');
             setSettingsOpen(true);
             stopRecordingRef.current?.();
+          } else if (res.status === 429) {
+            showToast('Groq rate limit reached — pausing briefly.');
           }
           return;
         }
 
         const text = refineText(String(data.text || ''));
-        if (!text) return;
-        const nowSec = getCurrentElapsedSec();
-        const prevSegs = segmentsRef.current;
-        const prevEnd = prevSegs.length > 0 ? prevSegs[prevSegs.length - 1].endSec : 0;
-        appendSegment({
-          id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          text,
-          startSec: Math.max(prevEnd, Math.max(0, nowSec - 4)),
-          endSec: nowSec,
-          confidence: 0.96,
-          alternatives: [text],
-        });
+        commitOrderedChunk(seq, text);
       } catch {
-        // Ignore transient network hiccups on single chunks
+        commitOrderedChunk(seq, '');
+      } finally {
+        if (completedChunksRef.current.size === 0) {
+          setInterimText('');
+        }
       }
     },
-    [settings.provider, settings.groqApiKey, settings.apiKey, settings.whisperModel, language, refineText, getCurrentElapsedSec, appendSegment, showToast]
+    [
+      settings.provider,
+      settings.groqApiKey,
+      settings.apiKey,
+      settings.whisperModel,
+      language,
+      refineText,
+      commitOrderedChunk,
+      showToast,
+    ]
   );
 
   const stopRecordingRef = useRef<(() => void) | null>(null);
@@ -552,11 +594,18 @@ export default function FrostVoiceStudio() {
     recordStreamRef.current = null;
   }, []);
 
-  // Records clean standalone 4s audio chunks so every chunk has a valid container header for Groq/OpenAI Whisper
+  // Records lightweight 2.2s standalone 24kbps speech chunks for ultra-fast mobile upload & low latency
   const startCloudChunkLoop = useCallback(async () => {
     try {
       if (!recordStreamRef.current) {
-        recordStreamRef.current = await navigator.mediaDevices.getUserMedia({ audio: true });
+        recordStreamRef.current = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            channelCount: 1,
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
       }
     } catch {
       stopRecordingRef.current?.();
@@ -566,6 +615,10 @@ export default function FrostVoiceStudio() {
       return;
     }
 
+    chunkSeqRef.current = 0;
+    nextCommitSeqRef.current = 0;
+    completedChunksRef.current.clear();
+
     const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
       ? 'audio/webm;codecs=opus'
       : MediaRecorder.isTypeSupported('audio/mp4')
@@ -574,11 +627,12 @@ export default function FrostVoiceStudio() {
 
     const runCycle = () => {
       if (!shouldKeepListeningRef.current || isPausedRef.current || !recordStreamRef.current) return;
+      const mySeq = chunkSeqRef.current++;
       activeChunksRef.current = [];
       let mr: MediaRecorder;
       try {
         mr = mimeType
-          ? new MediaRecorder(recordStreamRef.current, { mimeType })
+          ? new MediaRecorder(recordStreamRef.current, { mimeType, audioBitsPerSecond: 24000 })
           : new MediaRecorder(recordStreamRef.current);
       } catch {
         return;
@@ -592,7 +646,7 @@ export default function FrostVoiceStudio() {
       mr.onstop = () => {
         const blob = new Blob(activeChunksRef.current, { type: mr.mimeType || mimeType || 'audio/webm' });
         activeChunksRef.current = [];
-        void transcribeLiveChunk(blob);
+        void transcribeLiveChunk(blob, mySeq);
       };
 
       mr.start();
@@ -607,7 +661,7 @@ export default function FrostVoiceStudio() {
         if (shouldKeepListeningRef.current && !isPausedRef.current) {
           runCycle();
         }
-      }, 4200);
+      }, 2200);
     };
 
     runCycle();
