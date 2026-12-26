@@ -14,7 +14,6 @@ import {
   Save,
   Search,
   Settings,
-  Snowflake,
   Sparkles,
   Square,
   Sun,
@@ -42,10 +41,10 @@ import type {
 } from '@/types/transcript';
 
 const STORAGE_KEYS = {
-  settings: 'frostvoice_next_settings_v2',
-  sessions: 'frostvoice_next_sessions_v2',
-  theme: 'frostvoice_next_theme_v2',
-  snow: 'frostvoice_next_snow_v2',
+  settings: 'frostvoice_settings_v3',
+  sessions: 'frostvoice_sessions_v3',
+  theme: 'frostvoice_theme_v3',
+  viewMode: 'frostvoice_view_v3',
 };
 
 const LANGUAGES = [
@@ -94,7 +93,7 @@ function formatSrtTime(totalSeconds: number): string {
   return `${h}:${m}:${s},${ms}`;
 }
 
-/** O(N + M) KMP-based JSX highlighter (no dynamic regex / backtracking). */
+/** O(N + M) KMP-based highlighter (zero dynamic regex / backtracking). */
 function renderHighlightedKmp(text: string, query: string, lps: number[]): React.ReactNode {
   const qLen = query.length;
   if (qLen === 0) return text;
@@ -114,9 +113,9 @@ function renderHighlightedKmp(text: string, query: string, lps: number[]): React
 }
 
 export default function FrostVoiceStudio() {
-  // UI & Theme (Default: 'pearl' — White Transparent Liquid Glass)
+  // Default: Professional Porcelain Light theme + Continuous Single Paragraph view
   const [theme, setTheme] = useState<'pearl' | 'midnight'>('pearl');
-  const [snowEnabled, setSnowEnabled] = useState(true);
+  const [viewMode, setViewMode] = useState<'paragraph' | 'lines'>('paragraph');
   const [mode, setMode] = useState<'mic' | 'file'>('mic');
   const [speechSupported, setSpeechSupported] = useState(true);
   const [statusKind, setStatusKind] = useState<'' | 'listening' | 'paused' | 'processing' | 'error'>('');
@@ -146,7 +145,7 @@ export default function FrostVoiceStudio() {
   const [isDragging, setIsDragging] = useState(false);
   const [isTranscribingFile, setIsTranscribingFile] = useState(false);
 
-  // Modals & Archive
+  // Menus & Modals
   const [exportOpen, setExportOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -156,56 +155,50 @@ export default function FrostVoiceStudio() {
   const [sessions, setSessions] = useState<SavedSession[]>([]);
 
   // Refs & DSA structures
-  const snowCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const waveCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-  const shouldRestartRef = useRef(false);
+  const shouldKeepListeningRef = useRef(false);
   const isPausedRef = useRef(false);
   const isRecordingRef = useRef(false);
   const elapsedMsRef = useRef(0);
   const startedAtMsRef = useRef<number | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const restartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const waveRafRef = useRef<number | null>(null);
-  const snowEnabledRef = useRef(true);
-  const themeRef = useRef<'pearl' | 'midnight'>('pearl');
   const ringBufferRef = useRef<AudioRingBuffer>(new AudioRingBuffer(10));
   const refineCacheRef = useRef<LRUCache<string, string>>(new LRUCache<string, string>(160));
   const segmentsRef = useRef<TranscriptSegment[]>([]);
-  const lastFinalTextRef = useRef<string>('');
-  const restartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastFinalKeyRef = useRef<string>('');
   const isMobileRef = useRef(false);
 
   useEffect(() => {
     const ua = navigator.userAgent || '';
-    isMobileRef.current = /Android|iPhone|iPad|iPod|Mobile/i.test(ua) || window.innerWidth <= 768;
+    isMobileRef.current = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
   }, []);
 
-  // Build Trie only when custom vocabulary rules change (O(R * L_rule))
   const vocabTrie = useMemo(() => {
     refineCacheRef.current.clear();
     return new VocabTrie(settings.vocabRaw);
   }, [settings.vocabRaw]);
 
-  // Clear LRU cache when post-processing flags change
   useEffect(() => {
     refineCacheRef.current.clear();
   }, [autoPunct, stripFillers]);
 
-  // Build KMP LPS table once per query change (O(M))
   const trimmedQuery = searchQuery.trim();
   const kmpLps = useMemo(() => buildKmpLps(trimmedQuery.toLowerCase()), [trimmedQuery]);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToastMsg(null), 2500);
+    toastTimerRef.current = setTimeout(() => setToastMsg(null), 2400);
   }, []);
 
   useEffect(() => {
@@ -217,30 +210,23 @@ export default function FrostVoiceStudio() {
   }, [isRecording]);
 
   useEffect(() => {
-    snowEnabledRef.current = snowEnabled;
-  }, [snowEnabled]);
-
-  useEffect(() => {
     segmentsRef.current = segments;
   }, [segments]);
 
   useEffect(() => {
-    themeRef.current = theme;
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
-  // Load persisted state
   useEffect(() => {
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
     setSpeechSupported(Boolean(SpeechRec));
 
     try {
       const savedTheme = localStorage.getItem(STORAGE_KEYS.theme);
-      if (savedTheme === 'pearl' || savedTheme === 'midnight') {
-        setTheme(savedTheme);
-      }
-      const savedSnow = localStorage.getItem(STORAGE_KEYS.snow);
-      if (savedSnow === '0') setSnowEnabled(false);
+      if (savedTheme === 'pearl' || savedTheme === 'midnight') setTheme(savedTheme);
+
+      const savedView = localStorage.getItem(STORAGE_KEYS.viewMode);
+      if (savedView === 'paragraph' || savedView === 'lines') setViewMode(savedView);
 
       const savedSettings = JSON.parse(localStorage.getItem(STORAGE_KEYS.settings) || 'null');
       if (savedSettings) {
@@ -256,80 +242,13 @@ export default function FrostVoiceStudio() {
     }
   }, []);
 
-  // Graceful cleanup of audio blob URLs
   useEffect(() => {
     return () => {
       if (audioUrl) URL.revokeObjectURL(audioUrl);
     };
   }, [audioUrl]);
 
-  // Snowfall canvas (only runs rAF loop when enabled — zero idle CPU/GPU cost!)
-  useEffect(() => {
-    const canvas = snowCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    if (!snowEnabled) {
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      return;
-    }
-
-    let width = 0;
-    let height = 0;
-    let rafId = 0;
-    let flakes: Array<{ x: number; y: number; r: number; speed: number; drift: number; alpha: number }> = [];
-
-    const resize = () => {
-      width = canvas.width = window.innerWidth;
-      height = canvas.height = window.innerHeight;
-      const isMobile = width <= 700;
-      const maxFlakes = isMobile ? 26 : 60;
-      const density = isMobile ? 32000 : 24000;
-      const count = Math.min(maxFlakes, Math.floor((width * height) / density));
-      flakes = Array.from({ length: count }, () => ({
-        x: Math.random() * width,
-        y: Math.random() * height,
-        r: Math.random() * 2.4 + 0.8,
-        speed: Math.random() * 0.6 + 0.2,
-        drift: Math.random() * 0.36 - 0.18,
-        alpha: Math.random() * 0.52 + 0.2,
-      }));
-    };
-
-    const step = () => {
-      ctx.clearRect(0, 0, width, height);
-      const rgb = themeRef.current === 'pearl' ? '255, 255, 255' : '235, 248, 255';
-      ctx.fillStyle = `rgb(${rgb})`;
-      for (let i = 0; i < flakes.length; i++) {
-        const f = flakes[i];
-        ctx.globalAlpha = f.alpha;
-        ctx.beginPath();
-        ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
-        ctx.fill();
-        f.y += f.speed;
-        f.x += f.drift + Math.sin(f.y * 0.01) * 0.15;
-        if (f.y > height + 6) {
-          f.y = -6;
-          f.x = Math.random() * width;
-        }
-        if (f.x > width + 6) f.x = -6;
-        if (f.x < -6) f.x = width + 6;
-      }
-      ctx.globalAlpha = 1;
-      rafId = requestAnimationFrame(step);
-    };
-
-    window.addEventListener('resize', resize);
-    resize();
-    step();
-    return () => {
-      window.removeEventListener('resize', resize);
-      cancelAnimationFrame(rafId);
-    };
-  }, [snowEnabled]);
-
-  // O(L) Trie + O(1) Set + O(1) LRU Cache text refinement pipeline
+  // O(L) Trie + O(1) Set + O(1) LRU Cache text refinement (no forced line-break periods when continuous)
   const refineText = useCallback(
     (raw: string): string => {
       const normalized = raw.trim();
@@ -339,15 +258,13 @@ export default function FrostVoiceStudio() {
       if (cached !== undefined) return cached;
 
       let tokens = normalized.split(/\s+/);
-      if (stripFillers) {
-        tokens = stripFillerTokens(tokens);
-      }
+      if (stripFillers) tokens = stripFillerTokens(tokens);
       tokens = vocabTrie.replace(tokens);
 
       let text = tokens.join(' ').trim();
       if (autoPunct && text.length > 0) {
         text = text.charAt(0).toUpperCase() + text.slice(1);
-        if (!/[.!?।]$/.test(text)) text += '.';
+        if (!/[.!?।,;:]$/.test(text)) text += '.';
       }
 
       refineCacheRef.current.set(normalized, text);
@@ -356,7 +273,6 @@ export default function FrostVoiceStudio() {
     [autoPunct, stripFillers, vocabTrie]
   );
 
-  // Idle glass waveform
   const drawIdleWave = useCallback(() => {
     const canvas = waveCanvasRef.current;
     if (!canvas) return;
@@ -370,20 +286,12 @@ export default function FrostVoiceStudio() {
     const w = canvas.width;
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
-
-    const isPearl = themeRef.current === 'pearl';
-    const grad = ctx.createLinearGradient(0, 0, w, 0);
-    grad.addColorStop(0, isPearl ? 'rgba(59,130,246,0.22)' : 'rgba(56,189,248,0.22)');
-    grad.addColorStop(0.5, isPearl ? 'rgba(139,92,246,0.68)' : 'rgba(167,139,250,0.68)');
-    grad.addColorStop(1, isPearl ? 'rgba(236,72,153,0.28)' : 'rgba(244,114,182,0.26)');
-
-    ctx.strokeStyle = grad;
-    ctx.lineWidth = Math.max(2, dpr * 2);
-    ctx.lineCap = 'round';
+    ctx.strokeStyle = 'rgba(37, 99, 235, 0.42)';
+    ctx.lineWidth = Math.max(2, dpr * 1.8);
     ctx.beginPath();
-    ctx.moveTo(0, h * 0.62);
-    for (let x = 0; x <= w; x += 6) {
-      const y = h * 0.62 + Math.sin(x * 0.022) * (h * 0.048);
+    ctx.moveTo(0, h * 0.56);
+    for (let x = 0; x <= w; x += 8) {
+      const y = h * 0.56 + Math.sin(x * 0.025) * (h * 0.045);
       ctx.lineTo(x, y);
     }
     ctx.stroke();
@@ -393,7 +301,6 @@ export default function FrostVoiceStudio() {
     if (!isRecording) drawIdleWave();
   }, [theme, isRecording, mode, drawIdleWave]);
 
-  // Lightweight smooth ambient wave for mobile (never locks mic hardware)
   const startMobileAmbientWave = useCallback(() => {
     if (waveRafRef.current) cancelAnimationFrame(waveRafRef.current);
     setMicLevelLabel('Listening');
@@ -417,22 +324,18 @@ export default function FrostVoiceStudio() {
       const barCount = 24;
       const gap = targetW * 0.018;
       const barW = (targetW - gap * (barCount - 1)) / barCount;
-      const grad = ctx.createLinearGradient(0, targetH, 0, 0);
-      grad.addColorStop(0, '#3b82f6');
-      grad.addColorStop(0.55, '#8b5cf6');
-      grad.addColorStop(1, '#ec4899');
-      ctx.fillStyle = grad;
+      ctx.fillStyle = '#2563eb';
 
-      phase += isPausedRef.current ? 0.01 : 0.1;
+      phase += isPausedRef.current ? 0.01 : 0.09;
       for (let i = 0; i < barCount; i++) {
         const amp = isPausedRef.current
           ? 0.08
-          : 0.18 + 0.34 * Math.abs(Math.sin(phase + i * 0.42)) * (0.65 + 0.35 * Math.sin(phase * 0.5 + i));
-        const barH = amp * (targetH * 0.62);
+          : 0.16 + 0.34 * Math.abs(Math.sin(phase + i * 0.45));
+        const barH = amp * (targetH * 0.6);
         const x = i * (barW + gap);
-        const y = targetH * 0.88 - barH;
+        const y = targetH * 0.85 - barH;
         ctx.beginPath();
-        ctx.roundRect(x, y, barW, barH, Math.min(barW / 2, 6));
+        ctx.roundRect(x, y, barW, barH, Math.min(barW / 2, 4));
         ctx.fill();
       }
       waveRafRef.current = requestAnimationFrame(draw);
@@ -440,13 +343,12 @@ export default function FrostVoiceStudio() {
     draw();
   }, []);
 
-  // Live visualizer: desktop uses Web Audio API; mobile skips getUserMedia so SpeechRecognition keeps exclusive mic access
   const startAudioVisualizer = useCallback(async () => {
+    // Never open getUserMedia alongside SpeechRecognition on mobile (avoids exclusive mic lock)
     if (isMobileRef.current) {
       startMobileAmbientWave();
       return;
     }
-
     try {
       ringBufferRef.current.reset();
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -462,7 +364,6 @@ export default function FrostVoiceStudio() {
       analyserRef.current = analyser;
 
       const data = new Uint8Array(analyser.frequencyBinCount);
-
       const draw = () => {
         const canvas = waveCanvasRef.current;
         const an = analyserRef.current;
@@ -484,24 +385,20 @@ export default function FrostVoiceStudio() {
         let sum = 0;
         for (let i = 0; i < data.length; i++) sum += data[i];
         const smoothed = ringBufferRef.current.push(sum / data.length);
-        setMicLevelLabel(isPausedRef.current ? 'Paused' : smoothed > 20 ? 'Voice Active' : 'Listening');
+        setMicLevelLabel(isPausedRef.current ? 'Paused' : smoothed > 18 ? 'Speaking' : 'Listening');
 
-        const barCount = 34;
-        const gap = targetW * 0.012;
+        const barCount = 30;
+        const gap = targetW * 0.014;
         const barW = (targetW - gap * (barCount - 1)) / barCount;
-        const grad = ctx.createLinearGradient(0, targetH, 0, 0);
-        grad.addColorStop(0, '#3b82f6');
-        grad.addColorStop(0.55, '#8b5cf6');
-        grad.addColorStop(1, '#ec4899');
-        ctx.fillStyle = grad;
+        ctx.fillStyle = '#2563eb';
 
         for (let i = 0; i < barCount; i++) {
           const val = isPausedRef.current ? 6 : data[Math.floor((i / barCount) * data.length * 0.78)] || 6;
           const barH = Math.max(0.06, val / 255) * (targetH * 0.56);
           const x = i * (barW + gap);
-          const y = targetH * 0.88 - barH;
+          const y = targetH * 0.85 - barH;
           ctx.beginPath();
-          ctx.roundRect(x, y, barW, barH, Math.min(barW / 2, 6));
+          ctx.roundRect(x, y, barW, barH, Math.min(barW / 2, 4));
           ctx.fill();
         }
         waveRafRef.current = requestAnimationFrame(draw);
@@ -546,24 +443,30 @@ export default function FrostVoiceStudio() {
   }, []);
 
   const stopRecording = useCallback(() => {
-    setIsRecording(false);
-    setIsPaused(false);
+    shouldKeepListeningRef.current = false;
     isRecordingRef.current = false;
     isPausedRef.current = false;
-    shouldRestartRef.current = false;
-    lastFinalTextRef.current = '';
+    setIsRecording(false);
+    setIsPaused(false);
+    lastFinalKeyRef.current = '';
     if (restartTimerRef.current) {
       clearTimeout(restartTimerRef.current);
       restartTimerRef.current = null;
     }
     pauseTimer();
 
-    try {
-      recognitionRef.current?.stop();
-    } catch {
-      // Ignore
-    }
+    const rec = recognitionRef.current;
     recognitionRef.current = null;
+    if (rec) {
+      rec.onend = null;
+      rec.onerror = null;
+      rec.onresult = null;
+      try {
+        rec.stop();
+      } catch {
+        // Ignore
+      }
+    }
 
     stopAudioVisualizer();
     setInterimText('');
@@ -575,30 +478,36 @@ export default function FrostVoiceStudio() {
   const appendSegment = useCallback((seg: TranscriptSegment) => {
     const hadPrevious = segmentsRef.current.length > 0;
     setSegments((prev) => [...prev, seg]);
-    // O(1) incremental stats update
     setStats((prev) => addSegmentStats(prev, seg, hadPrevious));
   }, []);
 
-  const buildRecognition = useCallback(
-    (langOverride?: string): SpeechRecognitionLike | null => {
+  // Stable SpeechRecognition factory — keeps one smooth continuous session without UI flashing
+  const launchRecognition = useCallback(
+    (langOverride?: string) => {
       const Ctor: SpeechRecognitionConstructor | undefined =
         window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (!Ctor) return null;
+      if (!Ctor) return;
+
+      // Cleanly detach any old instance before starting a new one
+      if (recognitionRef.current) {
+        recognitionRef.current.onend = null;
+        recognitionRef.current.onerror = null;
+        recognitionRef.current.onresult = null;
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // Ignore
+        }
+      }
 
       const rec = new Ctor();
       rec.lang = langOverride || language;
-      // On mobile Chrome/Safari, non-continuous mode with clean fresh restarts prevents stuck sessions & duplicated text
-      rec.continuous = !isMobileRef.current;
+      rec.continuous = true;
       rec.interimResults = true;
-      rec.maxAlternatives = 3;
-
-      rec.onstart = () => {
-        setStatusKind(isPausedRef.current ? 'paused' : 'listening');
-        setStatusLabel(isPausedRef.current ? 'Paused' : 'Listening Live');
-      };
+      rec.maxAlternatives = 2;
 
       rec.onresult = (event) => {
-        if (isPausedRef.current) return;
+        if (!shouldKeepListeningRef.current || isPausedRef.current) return;
         let interim = '';
 
         for (let i = event.resultIndex; i < event.results.length; i++) {
@@ -609,11 +518,9 @@ export default function FrostVoiceStudio() {
           if (result.isFinal) {
             const rawFinal = primary.transcript.trim();
             if (!rawFinal) continue;
-
-            // Deduplicate consecutive identical/repeated Android Chrome finalized outputs
-            const normalizedKey = rawFinal.toLowerCase();
-            if (normalizedKey === lastFinalTextRef.current) continue;
-            lastFinalTextRef.current = normalizedKey;
+            const key = rawFinal.toLowerCase();
+            if (key === lastFinalKeyRef.current) continue;
+            lastFinalKeyRef.current = key;
 
             const alts = Array.from({ length: result.length }, (_, idx) => result[idx]?.transcript.trim() || '').filter(
               Boolean
@@ -640,37 +547,41 @@ export default function FrostVoiceStudio() {
       };
 
       rec.onerror = (event) => {
+        // Ignore harmless silence/abort events so we don't flash errors or loop
         if (event.error === 'no-speech' || event.error === 'aborted') return;
         if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
-          shouldRestartRef.current = false;
           stopRecording();
           setStatusKind('error');
           setStatusLabel('Mic Blocked');
           showToast('Microphone permission denied. Please allow mic access.');
           return;
         }
-        setStatusKind('error');
-        setStatusLabel(`Error: ${event.error}`);
+        if (event.error === 'audio-capture') {
+          stopRecording();
+          setStatusKind('error');
+          setStatusLabel('No Mic');
+          showToast('No microphone detected on this device.');
+          return;
+        }
       };
 
       rec.onend = () => {
-        if (!shouldRestartRef.current || isPausedRef.current) return;
+        // Only auto-resume silently if the user has NOT clicked Stop or Pause
+        if (!shouldKeepListeningRef.current || isPausedRef.current) return;
         if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
-        // Fresh instance + gentle delay avoids InvalidStateError & dead sessions on Android/iOS
         restartTimerRef.current = setTimeout(() => {
-          if (!shouldRestartRef.current || isPausedRef.current) return;
-          lastFinalTextRef.current = '';
-          const nextRec = buildRecognition(langOverride || language);
-          recognitionRef.current = nextRec;
-          try {
-            nextRec?.start();
-          } catch {
-            // Will retry on next user tap if browser blocked auto-restart
-          }
-        }, isMobileRef.current ? 180 : 220);
+          if (!shouldKeepListeningRef.current || isPausedRef.current) return;
+          lastFinalKeyRef.current = '';
+          launchRecognition(langOverride || language);
+        }, 300);
       };
 
-      return rec;
+      recognitionRef.current = rec;
+      try {
+        rec.start();
+      } catch {
+        // Browser may reject if still releasing previous instance
+      }
     },
     [language, refineText, getCurrentElapsedSec, appendSegment, stopRecording, showToast]
   );
@@ -681,25 +592,19 @@ export default function FrostVoiceStudio() {
       return;
     }
 
-    setIsRecording(true);
-    setIsPaused(false);
+    shouldKeepListeningRef.current = true;
     isRecordingRef.current = true;
     isPausedRef.current = false;
-    shouldRestartRef.current = true;
-
-    const rec = buildRecognition();
-    recognitionRef.current = rec;
-    try {
-      rec?.start();
-    } catch {
-      // Ignore
-    }
-
+    setIsRecording(true);
+    setIsPaused(false);
     setStatusKind('listening');
-    setStatusLabel('Listening Live');
+    setStatusLabel('Recording');
+    lastFinalKeyRef.current = '';
+
+    launchRecognition();
     startTimer();
     startAudioVisualizer();
-  }, [speechSupported, buildRecognition, startTimer, startAudioVisualizer, showToast]);
+  }, [speechSupported, launchRecognition, startTimer, startAudioVisualizer, showToast]);
 
   const togglePause = useCallback(() => {
     if (!isRecording) return;
@@ -708,28 +613,29 @@ export default function FrostVoiceStudio() {
     isPausedRef.current = nextPaused;
 
     if (nextPaused) {
+      if (restartTimerRef.current) {
+        clearTimeout(restartTimerRef.current);
+        restartTimerRef.current = null;
+      }
       pauseTimer();
       setInterimText('');
       setStatusKind('paused');
       setStatusLabel('Paused');
-      try {
-        recognitionRef.current?.stop();
-      } catch {
-        // Ignore
+      if (recognitionRef.current) {
+        recognitionRef.current.onend = null;
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // Ignore
+        }
       }
     } else {
       startTimer();
       setStatusKind('listening');
-      setStatusLabel('Listening Live');
-      const rec = buildRecognition();
-      recognitionRef.current = rec;
-      try {
-        rec?.start();
-      } catch {
-        // Ignore
-      }
+      setStatusLabel('Recording');
+      launchRecognition();
     }
-  }, [isRecording, isPaused, pauseTimer, startTimer, buildRecognition]);
+  }, [isRecording, isPaused, pauseTimer, startTimer, launchRecognition]);
 
   useEffect(() => {
     if (autoScroll && scrollRef.current) {
@@ -739,16 +645,19 @@ export default function FrostVoiceStudio() {
 
   useEffect(() => {
     return () => {
-      shouldRestartRef.current = false;
+      shouldKeepListeningRef.current = false;
       if (timerRef.current) clearInterval(timerRef.current);
       if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
       if (waveRafRef.current) cancelAnimationFrame(waveRafRef.current);
       mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
       audioCtxRef.current?.close().catch(() => {});
-      try {
-        recognitionRef.current?.stop();
-      } catch {
-        // Ignore
+      if (recognitionRef.current) {
+        recognitionRef.current.onend = null;
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // Ignore
+        }
       }
     };
   }, []);
@@ -773,9 +682,7 @@ export default function FrostVoiceStudio() {
   useEffect(() => {
     if (!exportOpen) return;
     const onClick = (e: MouseEvent) => {
-      if (!(e.target as HTMLElement).closest('.export-menu-wrap')) {
-        setExportOpen(false);
-      }
+      if (!(e.target as HTMLElement).closest('.export-menu-wrap')) setExportOpen(false);
     };
     document.addEventListener('click', onClick);
     return () => document.removeEventListener('click', onClick);
@@ -784,15 +691,15 @@ export default function FrostVoiceStudio() {
   useEffect(() => {
     if (!mobileMenuOpen) return;
     const onClick = (e: MouseEvent) => {
-      if (!(e.target as HTMLElement).closest('.mobile-menu-wrap')) {
-        setMobileMenuOpen(false);
-      }
+      if (!(e.target as HTMLElement).closest('.mobile-menu-wrap')) setMobileMenuOpen(false);
     };
     document.addEventListener('click', onClick);
     return () => document.removeEventListener('click', onClick);
   }, [mobileMenuOpen]);
 
-  // Derived O(1) display metrics from incremental stats accumulator
+  // Continuous paragraph text (one smooth paragraph!)
+  const continuousText = useMemo(() => segments.map((s) => s.text).join(' '), [segments]);
+
   const wpm = useMemo(() => {
     const mins = elapsedSec / 60;
     return mins > 0.08 && stats.words > 0 ? Math.round(stats.words / mins) : 0;
@@ -803,7 +710,6 @@ export default function FrostVoiceStudio() {
     [stats.confSum, stats.confCount]
   );
 
-  // KMP O(N + M) search match map (single pass)
   const searchMeta = useMemo(() => {
     if (!trimmedQuery) return { count: 0, matchedIds: null as Set<string> | null };
     let total = 0;
@@ -835,7 +741,7 @@ export default function FrostVoiceStudio() {
     if (!selectedFile) return;
     setIsTranscribingFile(true);
     setStatusKind('processing');
-    setStatusLabel('Transcribing File');
+    setStatusLabel('Transcribing');
 
     try {
       const formData = new FormData();
@@ -884,8 +790,8 @@ export default function FrostVoiceStudio() {
       }
 
       setStatusKind('');
-      setStatusLabel('Complete');
-      showToast('Audio file transcribed successfully');
+      setStatusLabel('Ready');
+      showToast('Audio file transcribed');
     } catch (err) {
       setStatusKind('error');
       setStatusLabel('Failed');
@@ -905,7 +811,6 @@ export default function FrostVoiceStudio() {
     a.style.display = 'none';
     document.body.appendChild(a);
     a.click();
-    // Delay cleanup so mobile/Safari/Firefox browsers complete the download stream
     setTimeout(() => {
       a.remove();
       URL.revokeObjectURL(url);
@@ -917,9 +822,10 @@ export default function FrostVoiceStudio() {
     const stamp = new Date().toISOString().slice(0, 10);
 
     if (format === 'txt') {
-      const content = segments
-        .map((s) => (showTimestamps ? `[${formatHMS(s.startSec)}] ${s.text}` : s.text))
-        .join('\n\n');
+      const content =
+        viewMode === 'paragraph'
+          ? continuousText
+          : segments.map((s) => (showTimestamps ? `[${formatHMS(s.startSec)}] ${s.text}` : s.text)).join('\n\n');
       downloadFile(content, `frostvoice-transcript-${stamp}.txt`, 'text/plain;charset=utf-8');
     } else if (format === 'srt') {
       const content = segments
@@ -941,11 +847,12 @@ export default function FrostVoiceStudio() {
       downloadFile(
         JSON.stringify(
           {
-            app: 'FrostVoice (Next.js)',
+            app: 'FrostVoice',
             developer: 'Vignesh Parmar',
             language,
             exportedAt: new Date().toISOString(),
             wordCount: stats.words,
+            transcript: continuousText,
             segments,
           },
           null,
@@ -957,15 +864,14 @@ export default function FrostVoiceStudio() {
     }
 
     setExportOpen(false);
-    showToast(`Exported as .${format}`);
+    showToast(`Exported .${format}`);
   };
 
   const handleSaveSession = () => {
     if (segments.length === 0) return;
-    const first = segments[0].text;
     const entry: SavedSession = {
       id: Date.now(),
-      title: first.slice(0, 48) + (first.length > 48 ? '…' : ''),
+      title: continuousText.slice(0, 48) + (continuousText.length > 48 ? '…' : ''),
       createdAt: new Date().toISOString(),
       language,
       wordCount: stats.words,
@@ -976,9 +882,9 @@ export default function FrostVoiceStudio() {
     try {
       localStorage.setItem(STORAGE_KEYS.sessions, JSON.stringify(next));
     } catch {
-      return showToast('Storage full — delete older sessions first');
+      return showToast('Storage full — delete old sessions first');
     }
-    showToast('Session saved to Archive');
+    showToast('Session saved');
   };
 
   const handleSaveSettings = () => {
@@ -989,26 +895,15 @@ export default function FrostVoiceStudio() {
       // Ignore
     }
     setSettingsOpen(false);
-    showToast('Settings saved locally');
+    showToast('Settings saved');
   };
 
   const handleLanguageChange = (nextLang: string) => {
     setLanguage(nextLang);
     if (isRecording && !isPaused) {
-      try {
-        recognitionRef.current?.stop();
-      } catch {
-        // Ignore
-      }
-      const rec = buildRecognition(nextLang);
-      recognitionRef.current = rec;
-      try {
-        rec?.start();
-      } catch {
-        // Ignore
-      }
+      launchRecognition(nextLang);
       const label = LANGUAGES.find((l) => l.value === nextLang)?.label || nextLang;
-      showToast(`Switched language to ${label}`);
+      showToast(`Language: ${label}`);
     }
   };
 
@@ -1020,469 +915,454 @@ export default function FrostVoiceStudio() {
     } catch {
       // Ignore
     }
-    showToast(next === 'pearl' ? 'Aurora Pearl (White Glass)' : 'Midnight Aurora');
   };
 
-  const toggleSnow = () => {
-    const next = !snowEnabled;
-    setSnowEnabled(next);
+  const toggleViewMode = (next: 'paragraph' | 'lines') => {
+    setViewMode(next);
     try {
-      localStorage.setItem(STORAGE_KEYS.snow, next ? '1' : '0');
+      localStorage.setItem(STORAGE_KEYS.viewMode, next);
     } catch {
       // Ignore
     }
   };
 
   return (
-    <>
-      {/* Vibrant Smooth Background Behind Transparent Liquid Glass */}
-      <div className="arctic-backdrop" aria-hidden="true">
-        <div className="aurora aurora-1" />
-        <div className="aurora aurora-2" />
-        <div className="aurora aurora-3" />
-        <div className="aurora aurora-4" />
-        <div className="frost-orb orb-1" />
-        <div className="frost-orb orb-2" />
-        <div className="frost-orb orb-3" />
-        <canvas ref={snowCanvasRef} className="snow-canvas" />
-      </div>
+    <div className="app-shell">
+      {/* Header */}
+      <header className="app-header card">
+        <div className="brand">
+          <div className="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32" width="22" height="22" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <rect x="6" y="13" width="3" height="6" rx="1.5" fill="currentColor" opacity="0.72" />
+              <rect x="11" y="8" width="3" height="16" rx="1.5" fill="currentColor" opacity="0.92" />
+              <rect x="16" y="5" width="3" height="22" rx="1.5" fill="currentColor" />
+              <rect x="21" y="10" width="3" height="12" rx="1.5" fill="currentColor" opacity="0.86" />
+              <rect x="26" y="13.5" width="2.5" height="5" rx="1.25" fill="currentColor" opacity="0.65" />
+            </svg>
+          </div>
+          <div className="brand-text">
+            <h1>FrostVoice</h1>
+            <span className="brand-sub">Real-Time Transcript</span>
+          </div>
+        </div>
 
-      <div className="app-shell">
-        {/* Floating Liquid Glass Header */}
-        <header className="glass-header liquid-glass">
-          <div className="brand">
-            <div className="brand-mark" aria-hidden="true">
-              <svg viewBox="0 0 32 32" width="24" height="24" fill="none" xmlns="http://www.w3.org/2000/svg">
-                <rect x="6" y="13" width="3" height="6" rx="1.5" fill="currentColor" opacity="0.72" />
-                <rect x="11" y="8" width="3" height="16" rx="1.5" fill="currentColor" opacity="0.92" />
-                <rect x="16" y="5" width="3" height="22" rx="1.5" fill="currentColor" />
-                <rect x="21" y="10" width="3" height="12" rx="1.5" fill="currentColor" opacity="0.86" />
-                <rect x="26" y="13.5" width="2.5" height="5" rx="1.25" fill="currentColor" opacity="0.65" />
-              </svg>
-            </div>
-            <div className="brand-text">
-              <h1>FrostVoice</h1>
-              <span className="brand-sub">Real-Time Transcript</span>
+        <div className="header-actions">
+          <div className={`status-pill ${statusKind}`} role="status" aria-live="polite">
+            <span className="status-dot" />
+            <span>{statusLabel}</span>
+          </div>
+
+          <div className="desktop-header-icons">
+            <button className="icon-btn" onClick={toggleTheme} title="Switch theme" aria-label="Switch theme">
+              {theme === 'pearl' ? <Moon size={17} /> : <Sun size={17} />}
+            </button>
+            <button
+              className="icon-btn"
+              onClick={() => setHistoryOpen(true)}
+              title="Saved Sessions"
+              aria-label="Open saved sessions"
+            >
+              <History size={17} />
+            </button>
+            <button
+              className="icon-btn"
+              onClick={() => {
+                setDraftSettings(settings);
+                setSettingsOpen(true);
+              }}
+              title="Settings"
+              aria-label="Open settings"
+            >
+              <Settings size={17} />
+            </button>
+          </div>
+
+          <div className="mobile-menu-wrap">
+            <button
+              className="icon-btn"
+              aria-label={mobileMenuOpen ? 'Close menu' : 'Open menu'}
+              aria-expanded={mobileMenuOpen}
+              onClick={() => setMobileMenuOpen((v) => !v)}
+            >
+              {mobileMenuOpen ? <X size={18} /> : <Menu size={18} />}
+            </button>
+
+            {mobileMenuOpen && (
+              <div className="mobile-dropdown" role="menu">
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    toggleTheme();
+                    setMobileMenuOpen(false);
+                  }}
+                >
+                  {theme === 'pearl' ? <Moon size={16} /> : <Sun size={16} />}
+                  <span>{theme === 'pearl' ? 'Dark Mode' : 'Light Mode'}</span>
+                </button>
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    setHistoryOpen(true);
+                    setMobileMenuOpen(false);
+                  }}
+                >
+                  <History size={16} />
+                  <span>Saved Sessions</span>
+                </button>
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    setDraftSettings(settings);
+                    setSettingsOpen(true);
+                    setMobileMenuOpen(false);
+                  }}
+                >
+                  <Settings size={16} />
+                  <span>Settings &amp; Vocabulary</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {!speechSupported && (
+        <div className="notice-banner card" role="alert">
+          <AlertTriangle size={20} className="notice-icon" />
+          <div>
+            <strong>Live browser transcription is unavailable here.</strong> Use <strong>Chrome</strong>,{' '}
+            <strong>Edge</strong>, or <strong>Safari</strong>, or switch to <strong>Audio File</strong> mode.
+          </div>
+        </div>
+      )}
+
+      <main className="workspace">
+        {/* Left Control Deck */}
+        <section className="control-deck card" aria-label="Recording Controls">
+          <div className="deck-header">
+            <span className="eyebrow">Input</span>
+            <div className="segmented" role="tablist" aria-label="Input Source">
+              <button
+                role="tab"
+                aria-selected={mode === 'mic'}
+                className={`seg-tab ${mode === 'mic' ? 'active' : ''}`}
+                onClick={() => setMode('mic')}
+              >
+                Live Mic
+              </button>
+              <button
+                role="tab"
+                aria-selected={mode === 'file'}
+                className={`seg-tab ${mode === 'file' ? 'active' : ''}`}
+                onClick={() => setMode('file')}
+              >
+                Audio File
+              </button>
             </div>
           </div>
 
-          <div className="header-actions">
-            <div className={`status-pill liquid-pill ${statusKind}`} role="status" aria-live="polite">
-              <span className="status-dot" />
-              <span className="status-label-text">{statusLabel}</span>
+          {mode === 'mic' ? (
+            <div className="input-panel">
+              <div className="visualizer-frame inset">
+                <canvas ref={waveCanvasRef} className="wave-canvas" />
+                <div className="viz-overlay">
+                  <span className="timer">{formatHMS(elapsedSec)}</span>
+                  <span className="mic-level-label">{micLevelLabel}</span>
+                </div>
+              </div>
+
+              <div className="record-core">
+                <button
+                  className={`record-orb ${isRecording ? 'recording' : ''}`}
+                  onClick={() => (isRecording ? stopRecording() : startRecording())}
+                  aria-label={isRecording ? 'Stop recording' : 'Start recording'}
+                >
+                  <span className="orb-ring" />
+                  <span className="orb-surface">
+                    {isRecording ? <Square size={24} fill="currentColor" /> : <Mic size={28} />}
+                  </span>
+                </button>
+                <div className="record-caption">
+                  <strong>
+                    {isRecording
+                      ? isPaused
+                        ? 'Paused — Tap to Stop'
+                        : 'Recording — Tap to Stop'
+                      : 'Tap to Start Recording'}
+                  </strong>
+                  <span>
+                    Shortcut: <kbd>Space</kbd>
+                  </span>
+                </div>
+              </div>
+
+              <div className="quick-controls">
+                <button className="btn" disabled={!isRecording} onClick={togglePause}>
+                  {isPaused ? <Play size={15} /> : <Pause size={15} />}
+                  <span>{isPaused ? 'Resume' : 'Pause'}</span>
+                </button>
+                <button className="btn" disabled={segments.length === 0} onClick={handleSaveSession}>
+                  <Save size={15} />
+                  <span>Save</span>
+                </button>
+              </div>
             </div>
-
-            {/* Desktop inline icon actions */}
-            <div className="desktop-header-icons">
-              <button
-                className="icon-btn liquid-pill"
-                onClick={toggleSnow}
-                aria-pressed={snowEnabled}
-                title="Toggle Snowfall"
-                aria-label="Toggle Snowfall"
-              >
-                <Snowflake size={17} />
-              </button>
-
-              <button
-                className="icon-btn liquid-pill"
-                onClick={toggleTheme}
-                title="Switch Aurora Pearl / Midnight theme"
-                aria-label="Switch theme"
-              >
-                {theme === 'pearl' ? <Sun size={17} /> : <Moon size={17} />}
-              </button>
-
-              <button
-                className="icon-btn liquid-pill"
-                onClick={() => setHistoryOpen(true)}
-                title="Saved Sessions"
-                aria-label="Open saved sessions"
-              >
-                <History size={17} />
-              </button>
-
-              <button
-                className="icon-btn liquid-pill"
-                onClick={() => {
-                  setDraftSettings(settings);
-                  setSettingsOpen(true);
+          ) : (
+            <div className="input-panel">
+              <div
+                className={`dropzone ${isDragging ? 'dragover' : ''}`}
+                tabIndex={0}
+                role="button"
+                aria-label="Upload audio file"
+                onClick={() => fileInputRef.current?.click()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    fileInputRef.current?.click();
+                  }
                 }}
-                title="Accuracy & API Settings"
-                aria-label="Open settings"
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDragging(true);
+                }}
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setIsDragging(false);
+                  handleSelectFile(e.dataTransfer.files[0]);
+                }}
               >
-                <Settings size={17} />
-              </button>
-            </div>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="audio/*,video/webm,video/mp4"
+                  hidden
+                  onChange={(e) => handleSelectFile(e.target.files?.[0])}
+                />
+                <div className="dropzone-icon">
+                  <Upload size={20} />
+                </div>
+                <strong>Drop an audio file here</strong>
+                <span>MP3, WAV, M4A, OGG, or WebM</span>
+                {selectedFile && (
+                  <span className="file-name">
+                    {selectedFile.name} ({(selectedFile.size / 1048576).toFixed(2)} MB)
+                  </span>
+                )}
+              </div>
 
-            {/* Mobile dropdown menu */}
-            <div className="mobile-menu-wrap">
+              {audioUrl && <audio ref={audioRef} src={audioUrl} controls className="glass-audio" />}
+
               <button
-                className="icon-btn liquid-pill mobile-menu-btn"
-                aria-label={mobileMenuOpen ? 'Close menu' : 'Open menu'}
-                aria-expanded={mobileMenuOpen}
-                onClick={() => setMobileMenuOpen((v) => !v)}
+                className="btn primary full-width"
+                disabled={!selectedFile || isTranscribingFile}
+                onClick={handleTranscribeFile}
               >
-                {mobileMenuOpen ? <X size={18} /> : <Menu size={18} />}
+                <Sparkles size={15} />
+                <span>{isTranscribingFile ? 'Transcribing…' : 'Transcribe via Whisper API'}</span>
               </button>
 
-              {mobileMenuOpen && (
-                <div className="mobile-dropdown liquid-glass" role="menu">
-                  <button
-                    role="menuitem"
-                    onClick={() => {
-                      toggleSnow();
-                      setMobileMenuOpen(false);
-                    }}
-                  >
-                    <Snowflake size={16} />
-                    <span>Snowfall: {snowEnabled ? 'On' : 'Off'}</span>
-                  </button>
-                  <button
-                    role="menuitem"
-                    onClick={() => {
-                      toggleTheme();
-                      setMobileMenuOpen(false);
-                    }}
-                  >
-                    {theme === 'pearl' ? <Moon size={16} /> : <Sun size={16} />}
-                    <span>{theme === 'pearl' ? 'Midnight Theme' : 'Aurora Pearl Theme'}</span>
-                  </button>
-                  <button
-                    role="menuitem"
-                    onClick={() => {
-                      setHistoryOpen(true);
-                      setMobileMenuOpen(false);
-                    }}
-                  >
-                    <History size={16} />
-                    <span>Saved Sessions</span>
-                  </button>
-                  <button
-                    role="menuitem"
-                    onClick={() => {
-                      setDraftSettings(settings);
-                      setSettingsOpen(true);
-                      setMobileMenuOpen(false);
-                    }}
-                  >
-                    <Settings size={16} />
-                    <span>Settings &amp; Vocabulary</span>
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-        </header>
-
-        {!speechSupported && (
-          <div className="notice-banner liquid-glass" role="alert">
-            <AlertTriangle size={22} className="notice-icon" />
-            <div>
-              <strong>Live browser speech recognition isn&apos;t available in this browser.</strong> Use{' '}
-              <strong>Google Chrome</strong>, <strong>Microsoft Edge</strong>, or <strong>Safari</strong> for instant
-              real-time mic transcription — or upload an audio file via <code>/api/transcribe</code>.
-            </div>
-          </div>
-        )}
-
-        <main className="workspace">
-          {/* Left Control Deck */}
-          <section className="control-deck liquid-glass" aria-label="Recording Controls">
-            <div className="deck-header">
-              <span className="eyebrow">Capture Studio</span>
-              <div className="mode-switch liquid-inset" role="tablist" aria-label="Input Source">
+              <p className="panel-note">
+                Add <code>OPENAI_API_KEY</code> in Vercel Env Vars or open{' '}
                 <button
-                  role="tab"
-                  aria-selected={mode === 'mic'}
-                  className={`mode-tab ${mode === 'mic' ? 'active' : ''}`}
-                  onClick={() => setMode('mic')}
+                  className="inline-link"
+                  onClick={() => {
+                    setDraftSettings(settings);
+                    setSettingsOpen(true);
+                  }}
                 >
-                  Live Mic
+                  Settings
                 </button>
-                <button
-                  role="tab"
-                  aria-selected={mode === 'file'}
-                  className={`mode-tab ${mode === 'file' ? 'active' : ''}`}
-                  onClick={() => setMode('file')}
-                >
-                  Audio File
-                </button>
+                .
+              </p>
+            </div>
+          )}
+
+          <div className="settings-stack">
+            <div className="field-group">
+              <label htmlFor="langSelect">Language</label>
+              <div className="select-wrap inset">
+                <select id="langSelect" value={language} onChange={(e) => handleLanguageChange(e.target.value)}>
+                  {LANGUAGES.map((l) => (
+                    <option key={l.value} value={l.value}>
+                      {l.label}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
 
-            {mode === 'mic' ? (
-              <div className="input-panel">
-                <div className="visualizer-frame liquid-inset">
-                  <canvas ref={waveCanvasRef} className="wave-canvas" />
-                  <div className="viz-overlay">
-                    <span className="timer">{formatHMS(elapsedSec)}</span>
-                    <span className="mic-level-label">{micLevelLabel}</span>
-                  </div>
-                </div>
+            <div className="toggles-grid">
+              <label className="toggle-chip">
+                <input type="checkbox" checked={autoPunct} onChange={(e) => setAutoPunct(e.target.checked)} />
+                <span className="chip-track" />
+                <span className="chip-label">Auto Punct.</span>
+              </label>
+              <label className="toggle-chip">
+                <input type="checkbox" checked={stripFillers} onChange={(e) => setStripFillers(e.target.checked)} />
+                <span className="chip-track" />
+                <span className="chip-label">Strip Fillers</span>
+              </label>
+              <label className="toggle-chip">
+                <input
+                  type="checkbox"
+                  checked={showTimestamps}
+                  onChange={(e) => setShowTimestamps(e.target.checked)}
+                />
+                <span className="chip-track" />
+                <span className="chip-label">Timestamps</span>
+              </label>
+              <label className="toggle-chip">
+                <input type="checkbox" checked={autoScroll} onChange={(e) => setAutoScroll(e.target.checked)} />
+                <span className="chip-track" />
+                <span className="chip-label">Auto-Scroll</span>
+              </label>
+            </div>
+          </div>
 
-                <div className="record-core">
-                  <button
-                    className={`record-orb ${isRecording ? 'recording' : ''}`}
-                    onClick={() => (isRecording ? stopRecording() : startRecording())}
-                    aria-label={isRecording ? 'Stop transcription' : 'Start real-time transcription'}
-                  >
-                    <span className="orb-ring ring-1" />
-                    <span className="orb-ring ring-2" />
-                    <span className="orb-surface">
-                      {isRecording ? <Square size={26} fill="currentColor" /> : <Mic size={30} />}
-                    </span>
-                  </button>
-                  <div className="record-caption">
-                    <strong>
-                      {isRecording
-                        ? isPaused
-                          ? 'Paused — Tap to Stop'
-                          : 'Listening… Tap to Stop'
-                        : 'Tap to Start Listening'}
-                    </strong>
-                    <span>
-                      Press <kbd>Space</kbd> anytime to toggle
-                    </span>
-                  </div>
-                </div>
+          <div className="metrics-bar">
+            <div className="metric-card inset">
+              <span className="metric-value">{stats.words}</span>
+              <span className="metric-label">Words</span>
+            </div>
+            <div className="metric-card inset">
+              <span className="metric-value">{wpm}</span>
+              <span className="metric-label">WPM</span>
+            </div>
+            <div className="metric-card inset">
+              <span className="metric-value">{avgConfidence}</span>
+              <span className="metric-label">Conf.</span>
+            </div>
+          </div>
+        </section>
 
-                <div className="quick-controls">
-                  <button className="glass-btn" disabled={!isRecording} onClick={togglePause}>
-                    {isPaused ? <Play size={15} /> : <Pause size={15} />}
-                    <span>{isPaused ? 'Resume' : 'Pause'}</span>
-                  </button>
-                  <button className="glass-btn" disabled={segments.length === 0} onClick={handleSaveSession}>
-                    <Save size={15} />
-                    <span>Save</span>
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="input-panel">
-                <div
-                  className={`dropzone liquid-inset ${isDragging ? 'dragover' : ''}`}
-                  tabIndex={0}
-                  role="button"
-                  aria-label="Upload audio file"
-                  onClick={() => fileInputRef.current?.click()}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      fileInputRef.current?.click();
-                    }
-                  }}
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setIsDragging(true);
-                  }}
-                  onDragLeave={() => setIsDragging(false)}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    setIsDragging(false);
-                    handleSelectFile(e.dataTransfer.files[0]);
-                  }}
-                >
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept="audio/*,video/webm,video/mp4"
-                    hidden
-                    onChange={(e) => handleSelectFile(e.target.files?.[0])}
-                  />
-                  <div className="dropzone-icon">
-                    <Upload size={22} />
-                  </div>
-                  <strong>Drop an audio file here</strong>
-                  <span>MP3, WAV, M4A, OGG, or WebM</span>
-                  {selectedFile && (
-                    <span className="file-name">
-                      {selectedFile.name} ({(selectedFile.size / 1048576).toFixed(2)} MB)
-                    </span>
-                  )}
-                </div>
+        {/* Right Transcript Stage */}
+        <section className="transcript-stage card" aria-label="Transcript">
+          <div className="stage-toolbar">
+            <div className="search-box inset">
+              <Search size={15} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search transcript..."
+                aria-label="Search transcript"
+              />
+              {trimmedQuery && <span className="search-count">{searchMeta.count}</span>}
+            </div>
 
-                {audioUrl && <audio ref={audioRef} src={audioUrl} controls className="glass-audio" />}
-
+            <div className="toolbar-actions">
+              {/* Paragraph vs Lines View Toggle */}
+              <div className="segmented" role="tablist" aria-label="Transcript Layout">
                 <button
-                  className="glass-btn primary full-width"
-                  disabled={!selectedFile || isTranscribingFile}
-                  onClick={handleTranscribeFile}
+                  role="tab"
+                  aria-selected={viewMode === 'paragraph'}
+                  className={`seg-tab ${viewMode === 'paragraph' ? 'active' : ''}`}
+                  onClick={() => toggleViewMode('paragraph')}
                 >
-                  <Sparkles size={16} />
-                  <span>{isTranscribingFile ? 'Transcribing…' : 'Transcribe via Whisper API'}</span>
+                  Paragraph
                 </button>
+                <button
+                  role="tab"
+                  aria-selected={viewMode === 'lines'}
+                  className={`seg-tab ${viewMode === 'lines' ? 'active' : ''}`}
+                  onClick={() => toggleViewMode('lines')}
+                >
+                  Lines
+                </button>
+              </div>
 
-                <p className="panel-note">
-                  Add <code>OPENAI_API_KEY</code> in <code>.env.local</code> or open{' '}
-                  <button
-                    className="inline-link"
-                    onClick={() => {
-                      setDraftSettings(settings);
-                      setSettingsOpen(true);
-                    }}
-                  >
-                    Settings
-                  </button>
-                  .
+              <button
+                className="btn compact"
+                onClick={() => {
+                  if (!continuousText) return showToast('Nothing to copy yet');
+                  navigator.clipboard?.writeText(continuousText);
+                  showToast('Transcript copied');
+                }}
+              >
+                <Copy size={14} />
+                <span>Copy</span>
+              </button>
+
+              <div className="export-menu-wrap">
+                <button
+                  className="btn compact primary"
+                  aria-haspopup="menu"
+                  aria-expanded={exportOpen}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setExportOpen((v) => !v);
+                  }}
+                >
+                  <Download size={14} />
+                  <span>Export</span>
+                </button>
+                {exportOpen && (
+                  <div className="dropdown-menu" role="menu">
+                    <button role="menuitem" onClick={() => handleExport('txt')}>
+                      Plain Text (.txt)
+                    </button>
+                    <button role="menuitem" onClick={() => handleExport('srt')}>
+                      Subtitles (.srt)
+                    </button>
+                    <button role="menuitem" onClick={() => handleExport('vtt')}>
+                      WebVTT (.vtt)
+                    </button>
+                    <button role="menuitem" onClick={() => handleExport('json')}>
+                      JSON Data (.json)
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <button
+                className="btn compact danger"
+                title="Clear transcript"
+                aria-label="Clear transcript"
+                onClick={() => {
+                  if (segments.length === 0) return;
+                  replaceSegments([]);
+                  elapsedMsRef.current = 0;
+                  setElapsedSec(0);
+                  showToast('Cleared');
+                }}
+              >
+                <Trash2 size={14} />
+              </button>
+            </div>
+          </div>
+
+          <div className="transcript-scroll" ref={scrollRef}>
+            {segments.length === 0 && !interimText && (
+              <div className="empty-state">
+                <div className="empty-icon" aria-hidden="true">
+                  <Mic size={26} />
+                </div>
+                <h2>{isRecording ? 'Listening — start speaking…' : 'Ready to transcribe'}</h2>
+                <p>
+                  {isRecording
+                    ? 'Your words will appear continuously in a single clean paragraph.'
+                    : 'Tap the microphone button or press Space. Speech flows smoothly in one continuous paragraph.'}
                 </p>
               </div>
             )}
 
-            <div className="settings-stack">
-              <div className="field-group">
-                <label htmlFor="langSelect">Recognition Language</label>
-                <div className="select-wrap liquid-inset">
-                  <select id="langSelect" value={language} onChange={(e) => handleLanguageChange(e.target.value)}>
-                    {LANGUAGES.map((l) => (
-                      <option key={l.value} value={l.value}>
-                        {l.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+            {/* Continuous Single-Paragraph View (Default) */}
+            {viewMode === 'paragraph' && (segments.length > 0 || interimText) && (
+              <div className="continuous-paragraph" aria-live="polite">
+                {continuousText && renderHighlightedKmp(continuousText, trimmedQuery, kmpLps)}
+                {interimText && (
+                  <>
+                    {continuousText ? ' ' : ''}
+                    <span className="continuous-interim">{interimText}</span>
+                  </>
+                )}
+                {isRecording && !isPaused && <span className="live-caret" aria-hidden="true" />}
               </div>
+            )}
 
-              <div className="toggles-grid">
-                <label className="toggle-chip liquid-inset">
-                  <input type="checkbox" checked={autoPunct} onChange={(e) => setAutoPunct(e.target.checked)} />
-                  <span className="chip-track" />
-                  <span className="chip-label">Auto Punctuation</span>
-                </label>
-                <label className="toggle-chip liquid-inset">
-                  <input type="checkbox" checked={stripFillers} onChange={(e) => setStripFillers(e.target.checked)} />
-                  <span className="chip-track" />
-                  <span className="chip-label">Strip Fillers</span>
-                </label>
-                <label className="toggle-chip liquid-inset">
-                  <input
-                    type="checkbox"
-                    checked={showTimestamps}
-                    onChange={(e) => setShowTimestamps(e.target.checked)}
-                  />
-                  <span className="chip-track" />
-                  <span className="chip-label">Timestamps</span>
-                </label>
-                <label className="toggle-chip liquid-inset">
-                  <input type="checkbox" checked={autoScroll} onChange={(e) => setAutoScroll(e.target.checked)} />
-                  <span className="chip-track" />
-                  <span className="chip-label">Auto-Scroll</span>
-                </label>
-              </div>
-            </div>
-
-            <div className="metrics-bar">
-              <div className="metric-card liquid-inset">
-                <span className="metric-value">{stats.words}</span>
-                <span className="metric-label">Words</span>
-              </div>
-              <div className="metric-card liquid-inset">
-                <span className="metric-value">{wpm}</span>
-                <span className="metric-label">WPM</span>
-              </div>
-              <div className="metric-card liquid-inset">
-                <span className="metric-value">{avgConfidence}</span>
-                <span className="metric-label">Confidence</span>
-              </div>
-            </div>
-          </section>
-
-          {/* Right Transcript Stage */}
-          <section className="transcript-stage liquid-glass" aria-label="Live Transcript">
-            <div className="stage-toolbar">
-              <div className="search-box liquid-inset">
-                <Search size={15} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
-                <input
-                  type="search"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search transcript (KMP fast search)..."
-                  aria-label="Search transcript"
-                />
-                {trimmedQuery && <span className="search-count">{searchMeta.count}</span>}
-              </div>
-
-              <div className="toolbar-actions">
-                <button
-                  className="glass-btn compact"
-                  onClick={() => {
-                    if (segments.length === 0) return showToast('Nothing to copy yet');
-                    navigator.clipboard?.writeText(segments.map((s) => s.text).join(' '));
-                    showToast('Full transcript copied');
-                  }}
-                >
-                  <Copy size={15} />
-                  <span>Copy</span>
-                </button>
-
-                <div className="export-menu-wrap">
-                  <button
-                    className="glass-btn compact primary"
-                    aria-haspopup="menu"
-                    aria-expanded={exportOpen}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setExportOpen((v) => !v);
-                    }}
-                  >
-                    <Download size={15} />
-                    <span>Export</span>
-                  </button>
-                  {exportOpen && (
-                    <div className="dropdown-menu liquid-glass" role="menu">
-                      <button role="menuitem" onClick={() => handleExport('txt')}>
-                        Plain Text (.txt)
-                      </button>
-                      <button role="menuitem" onClick={() => handleExport('srt')}>
-                        Subtitles (.srt)
-                      </button>
-                      <button role="menuitem" onClick={() => handleExport('vtt')}>
-                        WebVTT (.vtt)
-                      </button>
-                      <button role="menuitem" onClick={() => handleExport('json')}>
-                        Structured Data (.json)
-                      </button>
-                    </div>
-                  )}
-                </div>
-
-                <button
-                  className="glass-btn compact danger"
-                  title="Clear transcript"
-                  aria-label="Clear transcript"
-                  onClick={() => {
-                    if (segments.length === 0) return;
-                    replaceSegments([]);
-                    elapsedMsRef.current = 0;
-                    setElapsedSec(0);
-                    showToast('Transcript cleared');
-                  }}
-                >
-                  <Trash2 size={15} />
-                </button>
-              </div>
-            </div>
-
-            <div className="transcript-scroll" ref={scrollRef}>
-              {segments.length === 0 && !isRecording && (
-                <div className="empty-state">
-                  <div className="empty-crystal" aria-hidden="true">
-                    <Snowflake size={38} className="spin-slow" />
-                  </div>
-                  <h2>Crystal-clear words, instantly.</h2>
-                  <p>
-                    Tap the glowing orb to start real-time transcription. Click any finalized line to edit it, or switch
-                    alternate predictions for maximum accuracy.
-                  </p>
-                  <div className="feature-chips">
-                    <span className="mini-chip">Trie Vocab Engine</span>
-                    <span className="mini-chip">KMP Fast Search</span>
-                    <span className="mini-chip">LRU Memo Cache</span>
-                    <span className="mini-chip">Ring Buffer Audio</span>
-                  </div>
-                </div>
-              )}
-
+            {/* Timestamped Lines View (Optional) */}
+            {viewMode === 'lines' && (
               <div className="segments-list">
                 {segments.map((seg) => {
                   const dimmed = Boolean(searchMeta.matchedIds && !searchMeta.matchedIds.has(seg.id));
@@ -1495,7 +1375,7 @@ export default function FrostVoiceStudio() {
                       <div className="segment-meta">
                         <div className="meta-left">
                           {showTimestamps && <span className="seg-time">{formatHMS(seg.startSec)}</span>}
-                          {confPct !== null && <span className={`seg-conf ${confClass}`}>{confPct}% conf</span>}
+                          {confPct !== null && <span className={`seg-conf ${confClass}`}>{confPct}%</span>}
                         </div>
                         <div className="seg-actions">
                           <button
@@ -1515,7 +1395,6 @@ export default function FrostVoiceStudio() {
                           </button>
                         </div>
                       </div>
-
                       <div
                         className="segment-text"
                         contentEditable
@@ -1532,75 +1411,37 @@ export default function FrostVoiceStudio() {
                       >
                         {renderHighlightedKmp(seg.text, trimmedQuery, kmpLps)}
                       </div>
-
-                      {seg.alternatives.length > 1 && (
-                        <div className="alternatives-row">
-                          <span className="alt-label">Alternates:</span>
-                          {seg.alternatives.slice(1, 3).map((alt, i) => (
-                            <button
-                              key={i}
-                              className="alt-chip"
-                              title="Use this interpretation"
-                              onClick={() => {
-                                const cleaned = refineText(alt);
-                                replaceSegments(
-                                  segments.map((s) => {
-                                    if (s.id !== seg.id) return s;
-                                    const nextAlts = [...s.alternatives];
-                                    nextAlts[i + 1] = s.text;
-                                    nextAlts[0] = cleaned;
-                                    return { ...s, text: cleaned, alternatives: nextAlts };
-                                  })
-                                );
-                                showToast('Updated to alternate interpretation');
-                              }}
-                            >
-                              {alt}
-                            </button>
-                          ))}
-                        </div>
-                      )}
                     </article>
                   );
                 })}
-              </div>
-
-              {interimText && (
-                <div className="interim-card" aria-live="polite">
-                  <div className="interim-meta">
-                    <span className="live-wave">
-                      <span />
-                      <span />
-                      <span />
-                    </span>
-                    <span>Listening live...</span>
+                {interimText && (
+                  <div className="segment-card">
+                    <span className="continuous-interim">{interimText}</span>
+                    <span className="live-caret" aria-hidden="true" />
                   </div>
-                  <p className="interim-text">{interimText}</p>
-                </div>
-              )}
-            </div>
-
-            <div className="stage-footer">
-              <span className="accuracy-tip">
-                <strong>Accuracy Tip:</strong> Click any line to edit or pick alternates. Quiet mic input + custom
-                vocabulary gives the highest accuracy.
-              </span>
-              <span className="char-counter">{stats.chars} chars</span>
-            </div>
-          </section>
-        </main>
-
-        {/* Footer with Website Name & Developer Credit */}
-        <footer className="app-footer liquid-glass">
-          <div className="footer-left">
-            <strong className="footer-brand">FrostVoice</strong>
+                )}
+              </div>
+            )}
           </div>
-          <div className="developer-badge">
-            <span className="dev-label">Developed by</span>
-            <strong className="dev-name">Vignesh Parmar</strong>
+
+          <div className="stage-footer">
+            <span>
+              Best accuracy: single speaker near mic. Browser speech API does not separate multiple voices — use{' '}
+              <strong>Audio File (Whisper API)</strong> for noisy multi-speaker audio.
+            </span>
+            <span className="char-counter">{stats.chars} chars</span>
           </div>
-        </footer>
-      </div>
+        </section>
+      </main>
+
+      {/* Footer */}
+      <footer className="app-footer card">
+        <strong className="footer-brand">FrostVoice</strong>
+        <div className="developer-badge">
+          <span className="dev-label">Developed by</span>
+          <strong className="dev-name">Vignesh Parmar</strong>
+        </div>
+      </footer>
 
       {/* Settings Modal */}
       {settingsOpen && (
@@ -1613,41 +1454,37 @@ export default function FrostVoiceStudio() {
             if (e.target === e.currentTarget) setSettingsOpen(false);
           }}
         >
-          <div className="modal-card liquid-glass">
+          <div className="modal-card">
             <div className="modal-header">
               <div>
-                <span className="eyebrow">Precision Engine</span>
+                <span className="eyebrow">Configuration</span>
                 <h2 id="settingsTitle">Accuracy &amp; API Settings</h2>
               </div>
-              <button
-                className="icon-btn liquid-pill"
-                aria-label="Close settings"
-                onClick={() => setSettingsOpen(false)}
-              >
+              <button className="icon-btn" aria-label="Close settings" onClick={() => setSettingsOpen(false)}>
                 <X size={18} />
               </button>
             </div>
 
             <div className="modal-body">
               <div className="field-group">
-                <label htmlFor="apiKeyInput">OpenAI API Key (Optional — for /api/transcribe)</label>
+                <label htmlFor="apiKeyInput">OpenAI API Key (Optional — for Audio File Whisper Route)</label>
                 <input
                   id="apiKeyInput"
                   type="password"
-                  className="glass-input liquid-inset"
+                  className="input-field inset"
                   placeholder="sk-..."
                   autoComplete="off"
                   value={draftSettings.apiKey}
                   onChange={(e) => setDraftSettings((d) => ({ ...d, apiKey: e.target.value }))}
                 />
                 <small className="field-hint">
-                  Stored locally in your browser only (or set <code>OPENAI_API_KEY</code> in <code>.env.local</code>).
+                  Stored locally in your browser only (or set <code>OPENAI_API_KEY</code> in Vercel Env Vars).
                 </small>
               </div>
 
               <div className="field-group">
                 <label htmlFor="whisperModel">Whisper Model</label>
-                <div className="select-wrap liquid-inset">
+                <div className="select-wrap inset">
                   <select
                     id="whisperModel"
                     value={draftSettings.whisperModel}
@@ -1670,23 +1507,22 @@ export default function FrostVoiceStudio() {
                 <textarea
                   id="vocabInput"
                   rows={4}
-                  className="glass-input liquid-inset"
+                  className="input-field inset"
                   placeholder={'One rule per line:\nvignesh farmer => Vignesh Parmar\nfrost voice => FrostVoice'}
                   value={draftSettings.vocabRaw}
                   onChange={(e) => setDraftSettings((d) => ({ ...d, vocabRaw: e.target.value }))}
                 />
                 <small className="field-hint">
-                  Matched in single-pass <code>O(L)</code> time using a Prefix Tree (Trie). Format:{' '}
-                  <code>heard =&gt; correct</code>.
+                  Format: <code>heard =&gt; correct</code> (fast single-pass Prefix Tree matching).
                 </small>
               </div>
             </div>
 
             <div className="modal-footer">
-              <button className="glass-btn" onClick={() => setSettingsOpen(false)}>
+              <button className="btn" onClick={() => setSettingsOpen(false)}>
                 Cancel
               </button>
-              <button className="glass-btn primary" onClick={handleSaveSettings}>
+              <button className="btn primary" onClick={handleSaveSettings}>
                 Save Settings
               </button>
             </div>
@@ -1705,24 +1541,20 @@ export default function FrostVoiceStudio() {
             if (e.target === e.currentTarget) setHistoryOpen(false);
           }}
         >
-          <div className="modal-card liquid-glass wide">
+          <div className="modal-card wide">
             <div className="modal-header">
               <div>
                 <span className="eyebrow">Archive</span>
                 <h2 id="historyTitle">Saved Sessions</h2>
               </div>
-              <button
-                className="icon-btn liquid-pill"
-                aria-label="Close history"
-                onClick={() => setHistoryOpen(false)}
-              >
+              <button className="icon-btn" aria-label="Close history" onClick={() => setHistoryOpen(false)}>
                 <X size={18} />
               </button>
             </div>
 
             <div className="modal-body">
               {sessions.length === 0 ? (
-                <p className="empty-history">No saved sessions yet. Record a transcript and hit Save.</p>
+                <p className="empty-history">No saved sessions yet. Record a transcript and click Save.</p>
               ) : (
                 sessions.map((s) => (
                   <div key={s.id} className="history-item">
@@ -1734,7 +1566,7 @@ export default function FrostVoiceStudio() {
                     </div>
                     <div className="history-actions">
                       <button
-                        className="glass-btn compact"
+                        className="btn compact"
                         onClick={() => {
                           replaceSegments(s.segments || []);
                           setHistoryOpen(false);
@@ -1744,7 +1576,7 @@ export default function FrostVoiceStudio() {
                         Load
                       </button>
                       <button
-                        className="glass-btn compact danger"
+                        className="btn compact danger"
                         onClick={() => {
                           const next = sessions.filter((item) => item.id !== s.id);
                           setSessions(next);
@@ -1753,7 +1585,7 @@ export default function FrostVoiceStudio() {
                           } catch {
                             // Ignore
                           }
-                          showToast('Session deleted');
+                          showToast('Deleted');
                         }}
                       >
                         Delete
@@ -1768,10 +1600,10 @@ export default function FrostVoiceStudio() {
       )}
 
       {toastMsg && (
-        <div className="toast liquid-glass" role="status" aria-live="polite">
+        <div className="toast" role="status" aria-live="polite">
           {toastMsg}
         </div>
       )}
-    </>
+    </div>
   );
 }
