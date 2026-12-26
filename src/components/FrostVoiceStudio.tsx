@@ -178,6 +178,14 @@ export default function FrostVoiceStudio() {
   const ringBufferRef = useRef<AudioRingBuffer>(new AudioRingBuffer(10));
   const refineCacheRef = useRef<LRUCache<string, string>>(new LRUCache<string, string>(160));
   const segmentsRef = useRef<TranscriptSegment[]>([]);
+  const lastFinalTextRef = useRef<string>('');
+  const restartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isMobileRef = useRef(false);
+
+  useEffect(() => {
+    const ua = navigator.userAgent || '';
+    isMobileRef.current = /Android|iPhone|iPad|iPod|Mobile/i.test(ua) || window.innerWidth <= 768;
+  }, []);
 
   // Build Trie only when custom vocabulary rules change (O(R * L_rule))
   const vocabTrie = useMemo(() => {
@@ -385,8 +393,60 @@ export default function FrostVoiceStudio() {
     if (!isRecording) drawIdleWave();
   }, [theme, isRecording, mode, drawIdleWave]);
 
-  // Live visualizer using fixed-size Ring Buffer moving average
+  // Lightweight smooth ambient wave for mobile (never locks mic hardware)
+  const startMobileAmbientWave = useCallback(() => {
+    if (waveRafRef.current) cancelAnimationFrame(waveRafRef.current);
+    setMicLevelLabel('Listening');
+    let phase = 0;
+
+    const draw = () => {
+      const canvas = waveCanvasRef.current;
+      if (!canvas || !isRecordingRef.current) return;
+      const dpr = window.devicePixelRatio || 1;
+      const rect = canvas.getBoundingClientRect();
+      const targetW = Math.max(1, Math.floor(rect.width * dpr));
+      const targetH = Math.max(1, Math.floor(rect.height * dpr));
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      ctx.clearRect(0, 0, targetW, targetH);
+      const barCount = 24;
+      const gap = targetW * 0.018;
+      const barW = (targetW - gap * (barCount - 1)) / barCount;
+      const grad = ctx.createLinearGradient(0, targetH, 0, 0);
+      grad.addColorStop(0, '#3b82f6');
+      grad.addColorStop(0.55, '#8b5cf6');
+      grad.addColorStop(1, '#ec4899');
+      ctx.fillStyle = grad;
+
+      phase += isPausedRef.current ? 0.01 : 0.1;
+      for (let i = 0; i < barCount; i++) {
+        const amp = isPausedRef.current
+          ? 0.08
+          : 0.18 + 0.34 * Math.abs(Math.sin(phase + i * 0.42)) * (0.65 + 0.35 * Math.sin(phase * 0.5 + i));
+        const barH = amp * (targetH * 0.62);
+        const x = i * (barW + gap);
+        const y = targetH * 0.88 - barH;
+        ctx.beginPath();
+        ctx.roundRect(x, y, barW, barH, Math.min(barW / 2, 6));
+        ctx.fill();
+      }
+      waveRafRef.current = requestAnimationFrame(draw);
+    };
+    draw();
+  }, []);
+
+  // Live visualizer: desktop uses Web Audio API; mobile skips getUserMedia so SpeechRecognition keeps exclusive mic access
   const startAudioVisualizer = useCallback(async () => {
+    if (isMobileRef.current) {
+      startMobileAmbientWave();
+      return;
+    }
+
     try {
       ringBufferRef.current.reset();
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -448,10 +508,9 @@ export default function FrostVoiceStudio() {
       };
       draw();
     } catch {
-      setMicLevelLabel('No viz');
-      drawIdleWave();
+      startMobileAmbientWave();
     }
-  }, [drawIdleWave]);
+  }, [startMobileAmbientWave]);
 
   const stopAudioVisualizer = useCallback(() => {
     if (waveRafRef.current) cancelAnimationFrame(waveRafRef.current);
@@ -492,6 +551,11 @@ export default function FrostVoiceStudio() {
     isRecordingRef.current = false;
     isPausedRef.current = false;
     shouldRestartRef.current = false;
+    lastFinalTextRef.current = '';
+    if (restartTimerRef.current) {
+      clearTimeout(restartTimerRef.current);
+      restartTimerRef.current = null;
+    }
     pauseTimer();
 
     try {
@@ -523,7 +587,8 @@ export default function FrostVoiceStudio() {
 
       const rec = new Ctor();
       rec.lang = langOverride || language;
-      rec.continuous = true;
+      // On mobile Chrome/Safari, non-continuous mode with clean fresh restarts prevents stuck sessions & duplicated text
+      rec.continuous = !isMobileRef.current;
       rec.interimResults = true;
       rec.maxAlternatives = 3;
 
@@ -542,10 +607,18 @@ export default function FrostVoiceStudio() {
           if (!primary) continue;
 
           if (result.isFinal) {
+            const rawFinal = primary.transcript.trim();
+            if (!rawFinal) continue;
+
+            // Deduplicate consecutive identical/repeated Android Chrome finalized outputs
+            const normalizedKey = rawFinal.toLowerCase();
+            if (normalizedKey === lastFinalTextRef.current) continue;
+            lastFinalTextRef.current = normalizedKey;
+
             const alts = Array.from({ length: result.length }, (_, idx) => result[idx]?.transcript.trim() || '').filter(
               Boolean
             );
-            const cleaned = refineText(primary.transcript);
+            const cleaned = refineText(rawFinal);
             if (cleaned) {
               const nowSec = getCurrentElapsedSec();
               const prevSegs = segmentsRef.current;
@@ -581,21 +654,20 @@ export default function FrostVoiceStudio() {
       };
 
       rec.onend = () => {
-        if (shouldRestartRef.current && !isPausedRef.current) {
+        if (!shouldRestartRef.current || isPausedRef.current) return;
+        if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
+        // Fresh instance + gentle delay avoids InvalidStateError & dead sessions on Android/iOS
+        restartTimerRef.current = setTimeout(() => {
+          if (!shouldRestartRef.current || isPausedRef.current) return;
+          lastFinalTextRef.current = '';
+          const nextRec = buildRecognition(langOverride || language);
+          recognitionRef.current = nextRec;
           try {
-            rec.start();
+            nextRec?.start();
           } catch {
-            setTimeout(() => {
-              if (shouldRestartRef.current && !isPausedRef.current) {
-                try {
-                  rec.start();
-                } catch {
-                  // Ignore
-                }
-              }
-            }, 250);
+            // Will retry on next user tap if browser blocked auto-restart
           }
-        }
+        }, isMobileRef.current ? 180 : 220);
       };
 
       return rec;
@@ -669,6 +741,7 @@ export default function FrostVoiceStudio() {
     return () => {
       shouldRestartRef.current = false;
       if (timerRef.current) clearInterval(timerRef.current);
+      if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
       if (waveRafRef.current) cancelAnimationFrame(waveRafRef.current);
       mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
       audioCtxRef.current?.close().catch(() => {});
