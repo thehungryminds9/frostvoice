@@ -6,6 +6,7 @@ import {
   Copy,
   Download,
   History,
+  Menu,
   Mic,
   Moon,
   Pause,
@@ -147,6 +148,7 @@ export default function FrostVoiceStudio() {
 
   // Modals & Archive
   const [exportOpen, setExportOpen] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
@@ -253,12 +255,17 @@ export default function FrostVoiceStudio() {
     };
   }, [audioUrl]);
 
-  // Gentle snowfall canvas
+  // Snowfall canvas (only runs rAF loop when enabled — zero idle CPU/GPU cost!)
   useEffect(() => {
     const canvas = snowCanvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
+
+    if (!snowEnabled) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
 
     let width = 0;
     let height = 0;
@@ -268,39 +275,40 @@ export default function FrostVoiceStudio() {
     const resize = () => {
       width = canvas.width = window.innerWidth;
       height = canvas.height = window.innerHeight;
-      const count = Math.min(72, Math.floor((width * height) / 22000));
+      const isMobile = width <= 700;
+      const maxFlakes = isMobile ? 26 : 60;
+      const density = isMobile ? 32000 : 24000;
+      const count = Math.min(maxFlakes, Math.floor((width * height) / density));
       flakes = Array.from({ length: count }, () => ({
         x: Math.random() * width,
         y: Math.random() * height,
-        r: Math.random() * 2.6 + 0.8,
-        speed: Math.random() * 0.65 + 0.2,
-        drift: Math.random() * 0.42 - 0.21,
-        alpha: Math.random() * 0.55 + 0.22,
+        r: Math.random() * 2.4 + 0.8,
+        speed: Math.random() * 0.6 + 0.2,
+        drift: Math.random() * 0.36 - 0.18,
+        alpha: Math.random() * 0.52 + 0.2,
       }));
     };
 
     const step = () => {
       ctx.clearRect(0, 0, width, height);
-      if (snowEnabledRef.current) {
-        const rgb = themeRef.current === 'pearl' ? '255, 255, 255' : '235, 248, 255';
-        ctx.fillStyle = `rgb(${rgb})`;
-        for (let i = 0; i < flakes.length; i++) {
-          const f = flakes[i];
-          ctx.globalAlpha = f.alpha;
-          ctx.beginPath();
-          ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
-          ctx.fill();
-          f.y += f.speed;
-          f.x += f.drift + Math.sin(f.y * 0.01) * 0.18;
-          if (f.y > height + 6) {
-            f.y = -6;
-            f.x = Math.random() * width;
-          }
-          if (f.x > width + 6) f.x = -6;
-          if (f.x < -6) f.x = width + 6;
+      const rgb = themeRef.current === 'pearl' ? '255, 255, 255' : '235, 248, 255';
+      ctx.fillStyle = `rgb(${rgb})`;
+      for (let i = 0; i < flakes.length; i++) {
+        const f = flakes[i];
+        ctx.globalAlpha = f.alpha;
+        ctx.beginPath();
+        ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+        ctx.fill();
+        f.y += f.speed;
+        f.x += f.drift + Math.sin(f.y * 0.01) * 0.15;
+        if (f.y > height + 6) {
+          f.y = -6;
+          f.x = Math.random() * width;
         }
-        ctx.globalAlpha = 1;
+        if (f.x > width + 6) f.x = -6;
+        if (f.x < -6) f.x = width + 6;
       }
+      ctx.globalAlpha = 1;
       rafId = requestAnimationFrame(step);
     };
 
@@ -311,7 +319,7 @@ export default function FrostVoiceStudio() {
       window.removeEventListener('resize', resize);
       cancelAnimationFrame(rafId);
     };
-  }, []);
+  }, [snowEnabled]);
 
   // O(L) Trie + O(1) Set + O(1) LRU Cache text refinement pipeline
   const refineText = useCallback(
@@ -700,6 +708,17 @@ export default function FrostVoiceStudio() {
     return () => document.removeEventListener('click', onClick);
   }, [exportOpen]);
 
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onClick = (e: MouseEvent) => {
+      if (!(e.target as HTMLElement).closest('.mobile-menu-wrap')) {
+        setMobileMenuOpen(false);
+      }
+    };
+    document.addEventListener('click', onClick);
+    return () => document.removeEventListener('click', onClick);
+  }, [mobileMenuOpen]);
+
   // Derived O(1) display metrics from incremental stats accumulator
   const wpm = useMemo(() => {
     const mins = elapsedSec / 60;
@@ -972,48 +991,109 @@ export default function FrostVoiceStudio() {
           <div className="header-actions">
             <div className={`status-pill liquid-pill ${statusKind}`} role="status" aria-live="polite">
               <span className="status-dot" />
-              <span>{statusLabel}</span>
+              <span className="status-label-text">{statusLabel}</span>
             </div>
 
-            <button
-              className="icon-btn liquid-pill"
-              onClick={toggleSnow}
-              aria-pressed={snowEnabled}
-              title="Toggle Snowfall"
-              aria-label="Toggle Snowfall"
-            >
-              <Snowflake size={17} />
-            </button>
+            {/* Desktop inline icon actions */}
+            <div className="desktop-header-icons">
+              <button
+                className="icon-btn liquid-pill"
+                onClick={toggleSnow}
+                aria-pressed={snowEnabled}
+                title="Toggle Snowfall"
+                aria-label="Toggle Snowfall"
+              >
+                <Snowflake size={17} />
+              </button>
 
-            <button
-              className="icon-btn liquid-pill"
-              onClick={toggleTheme}
-              title="Switch Aurora Pearl / Midnight theme"
-              aria-label="Switch theme"
-            >
-              {theme === 'pearl' ? <Sun size={17} /> : <Moon size={17} />}
-            </button>
+              <button
+                className="icon-btn liquid-pill"
+                onClick={toggleTheme}
+                title="Switch Aurora Pearl / Midnight theme"
+                aria-label="Switch theme"
+              >
+                {theme === 'pearl' ? <Sun size={17} /> : <Moon size={17} />}
+              </button>
 
-            <button
-              className="icon-btn liquid-pill"
-              onClick={() => setHistoryOpen(true)}
-              title="Saved Sessions"
-              aria-label="Open saved sessions"
-            >
-              <History size={17} />
-            </button>
+              <button
+                className="icon-btn liquid-pill"
+                onClick={() => setHistoryOpen(true)}
+                title="Saved Sessions"
+                aria-label="Open saved sessions"
+              >
+                <History size={17} />
+              </button>
 
-            <button
-              className="icon-btn liquid-pill"
-              onClick={() => {
-                setDraftSettings(settings);
-                setSettingsOpen(true);
-              }}
-              title="Accuracy & API Settings"
-              aria-label="Open settings"
-            >
-              <Settings size={17} />
-            </button>
+              <button
+                className="icon-btn liquid-pill"
+                onClick={() => {
+                  setDraftSettings(settings);
+                  setSettingsOpen(true);
+                }}
+                title="Accuracy & API Settings"
+                aria-label="Open settings"
+              >
+                <Settings size={17} />
+              </button>
+            </div>
+
+            {/* Mobile dropdown menu */}
+            <div className="mobile-menu-wrap">
+              <button
+                className="icon-btn liquid-pill mobile-menu-btn"
+                aria-label={mobileMenuOpen ? 'Close menu' : 'Open menu'}
+                aria-expanded={mobileMenuOpen}
+                onClick={() => setMobileMenuOpen((v) => !v)}
+              >
+                {mobileMenuOpen ? <X size={18} /> : <Menu size={18} />}
+              </button>
+
+              {mobileMenuOpen && (
+                <div className="mobile-dropdown liquid-glass" role="menu">
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      toggleSnow();
+                      setMobileMenuOpen(false);
+                    }}
+                  >
+                    <Snowflake size={16} />
+                    <span>Snowfall: {snowEnabled ? 'On' : 'Off'}</span>
+                  </button>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      toggleTheme();
+                      setMobileMenuOpen(false);
+                    }}
+                  >
+                    {theme === 'pearl' ? <Moon size={16} /> : <Sun size={16} />}
+                    <span>{theme === 'pearl' ? 'Midnight Theme' : 'Aurora Pearl Theme'}</span>
+                  </button>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setHistoryOpen(true);
+                      setMobileMenuOpen(false);
+                    }}
+                  >
+                    <History size={16} />
+                    <span>Saved Sessions</span>
+                  </button>
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      setDraftSettings(settings);
+                      setSettingsOpen(true);
+                      setMobileMenuOpen(false);
+                    }}
+                  >
+                    <Settings size={16} />
+                    <span>Settings &amp; Vocabulary</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </header>
 
