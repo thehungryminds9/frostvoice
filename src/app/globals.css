@@ -1063,9 +1063,13 @@ kbd {
   display: flex;
   flex-direction: column;
   min-height: 520px;
+  overflow: visible;
+  z-index: 20;
 }
 
 .stage-toolbar {
+  position: relative;
+  z-index: 30;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1121,10 +1125,11 @@ kbd {
   padding: 6px;
   border-radius: var(--radius-md);
   background: var(--glass-bg-strong);
-  z-index: 30;
+  z-index: 120;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  animation: menuPop 0.18s var(--ease-glass);
 }
 
 .dropdown-menu button {

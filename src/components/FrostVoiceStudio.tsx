@@ -901,10 +901,15 @@ export default function FrostVoiceStudio() {
     const a = document.createElement('a');
     a.href = url;
     a.download = filename;
+    a.rel = 'noopener';
+    a.style.display = 'none';
     document.body.appendChild(a);
     a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    // Delay cleanup so mobile/Safari/Firefox browsers complete the download stream
+    setTimeout(() => {
+      a.remove();
+      URL.revokeObjectURL(url);
+    }, 1500);
   };
 
   const handleExport = (format: 'txt' | 'srt' | 'vtt' | 'json') => {
@@ -1415,7 +1420,10 @@ export default function FrostVoiceStudio() {
                     className="glass-btn compact primary"
                     aria-haspopup="menu"
                     aria-expanded={exportOpen}
-                    onClick={() => setExportOpen((v) => !v)}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setExportOpen((v) => !v);
+                    }}
                   >
                     <Download size={15} />
                     <span>Export</span>
