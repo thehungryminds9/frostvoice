@@ -176,6 +176,7 @@ export default function FrostVoiceStudio() {
   const refineCacheRef = useRef<LRUCache<string, string>>(new LRUCache<string, string>(160));
   const segmentsRef = useRef<TranscriptSegment[]>([]);
   const lastFinalKeyRef = useRef<string>('');
+  const interimTextRef = useRef<string>('');
   const isMobileRef = useRef(false);
 
   useEffect(() => {
@@ -442,10 +443,43 @@ export default function FrostVoiceStudio() {
     setElapsedSec(elapsedMsRef.current / 1000);
   }, []);
 
+  const appendSegment = useCallback((seg: TranscriptSegment) => {
+    const hadPrevious = segmentsRef.current.length > 0;
+    setSegments((prev) => [...prev, seg]);
+    setStats((prev) => addSegmentStats(prev, seg, hadPrevious));
+  }, []);
+
+  // Flushes any uncommitted live interim words into the saved transcript so ZERO words are ever lost on mobile restarts
+  const flushInterim = useCallback(() => {
+    const pending = interimTextRef.current.trim();
+    if (!pending) return;
+    interimTextRef.current = '';
+    setInterimText('');
+
+    const key = pending.toLowerCase();
+    if (key === lastFinalKeyRef.current) return;
+    lastFinalKeyRef.current = key;
+
+    const cleaned = refineText(pending);
+    if (!cleaned) return;
+    const nowSec = getCurrentElapsedSec();
+    const prevSegs = segmentsRef.current;
+    const prevEnd = prevSegs.length > 0 ? prevSegs[prevSegs.length - 1].endSec : 0;
+    appendSegment({
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      text: cleaned,
+      startSec: Math.max(prevEnd, Math.max(0, nowSec - 2)),
+      endSec: nowSec,
+      confidence: null,
+      alternatives: [cleaned],
+    });
+  }, [refineText, getCurrentElapsedSec, appendSegment]);
+
   const stopRecording = useCallback(() => {
     shouldKeepListeningRef.current = false;
     isRecordingRef.current = false;
     isPausedRef.current = false;
+    flushInterim();
     setIsRecording(false);
     setIsPaused(false);
     lastFinalKeyRef.current = '';
@@ -469,26 +503,20 @@ export default function FrostVoiceStudio() {
     }
 
     stopAudioVisualizer();
+    interimTextRef.current = '';
     setInterimText('');
     setMicLevelLabel('Standby');
     setStatusKind('');
     setStatusLabel('Ready');
-  }, [pauseTimer, stopAudioVisualizer]);
+  }, [flushInterim, pauseTimer, stopAudioVisualizer]);
 
-  const appendSegment = useCallback((seg: TranscriptSegment) => {
-    const hadPrevious = segmentsRef.current.length > 0;
-    setSegments((prev) => [...prev, seg]);
-    setStats((prev) => addSegmentStats(prev, seg, hadPrevious));
-  }, []);
-
-  // Stable SpeechRecognition factory — keeps one smooth continuous session without UI flashing
+  // Stable SpeechRecognition factory — flushes interim words on every cycle so Android Chrome never drops speech
   const launchRecognition = useCallback(
     (langOverride?: string) => {
       const Ctor: SpeechRecognitionConstructor | undefined =
         window.SpeechRecognition || window.webkitSpeechRecognition;
       if (!Ctor) return;
 
-      // Cleanly detach any old instance before starting a new one
       if (recognitionRef.current) {
         recognitionRef.current.onend = null;
         recognitionRef.current.onerror = null;
@@ -502,7 +530,8 @@ export default function FrostVoiceStudio() {
 
       const rec = new Ctor();
       rec.lang = langOverride || language;
-      rec.continuous = true;
+      // On mobile Chrome/Safari, continuous=false + flushInterim + fast restart is dramatically faster & more reliable
+      rec.continuous = !isMobileRef.current;
       rec.interimResults = true;
       rec.maxAlternatives = 2;
 
@@ -521,6 +550,7 @@ export default function FrostVoiceStudio() {
             const key = rawFinal.toLowerCase();
             if (key === lastFinalKeyRef.current) continue;
             lastFinalKeyRef.current = key;
+            interimTextRef.current = '';
 
             const alts = Array.from({ length: result.length }, (_, idx) => result[idx]?.transcript.trim() || '').filter(
               Boolean
@@ -540,14 +570,14 @@ export default function FrostVoiceStudio() {
               });
             }
           } else {
-            interim += primary.transcript;
+            interim += (interim ? ' ' : '') + primary.transcript.trim();
           }
         }
+        interimTextRef.current = interim.trim();
         setInterimText(interim.trim());
       };
 
       rec.onerror = (event) => {
-        // Ignore harmless silence/abort events so we don't flash errors or loop
         if (event.error === 'no-speech' || event.error === 'aborted') return;
         if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
           stopRecording();
@@ -566,14 +596,15 @@ export default function FrostVoiceStudio() {
       };
 
       rec.onend = () => {
-        // Only auto-resume silently if the user has NOT clicked Stop or Pause
+        // CRITICAL: save any pending interim words BEFORE restarting so Android Chrome never drops speech!
+        flushInterim();
         if (!shouldKeepListeningRef.current || isPausedRef.current) return;
         if (restartTimerRef.current) clearTimeout(restartTimerRef.current);
         restartTimerRef.current = setTimeout(() => {
           if (!shouldKeepListeningRef.current || isPausedRef.current) return;
           lastFinalKeyRef.current = '';
           launchRecognition(langOverride || language);
-        }, 300);
+        }, isMobileRef.current ? 120 : 220);
       };
 
       recognitionRef.current = rec;
@@ -583,7 +614,7 @@ export default function FrostVoiceStudio() {
         // Browser may reject if still releasing previous instance
       }
     },
-    [language, refineText, getCurrentElapsedSec, appendSegment, stopRecording, showToast]
+    [language, refineText, getCurrentElapsedSec, appendSegment, flushInterim, stopRecording, showToast]
   );
 
   const startRecording = useCallback(() => {
@@ -617,6 +648,7 @@ export default function FrostVoiceStudio() {
         clearTimeout(restartTimerRef.current);
         restartTimerRef.current = null;
       }
+      flushInterim();
       pauseTimer();
       setInterimText('');
       setStatusKind('paused');
@@ -635,7 +667,7 @@ export default function FrostVoiceStudio() {
       setStatusLabel('Recording');
       launchRecognition();
     }
-  }, [isRecording, isPaused, pauseTimer, startTimer, launchRecognition]);
+  }, [isRecording, isPaused, flushInterim, pauseTimer, startTimer, launchRecognition]);
 
   useEffect(() => {
     if (autoScroll && scrollRef.current) {
