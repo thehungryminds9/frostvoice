@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="glacier">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FrostVoice — Real-Time Audio to Transcript | Developed by Vignesh Parmar</title>
+  <meta name="description" content="Real-time audio-to-transcript web app with a modern pure liquid glass winter UI. Developed by Vignesh Parmar." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <!-- Ambient Arctic Backdrop -->
+  <div class="arctic-backdrop" aria-hidden="true">
+    <div class="aurora aurora-1"></div>
+    <div class="aurora aurora-2"></div>
+    <div class="aurora aurora-3"></div>
+    <div class="frost-orb orb-1"></div>
+    <div class="frost-orb orb-2"></div>
+    <div class="frost-orb orb-3"></div>
+    <canvas id="snowCanvas"></canvas>
+    <div class="grain-overlay"></div>
+  </div>
+
+  <!-- App Shell -->
+  <div class="app-shell">
+    <!-- Floating Liquid Glass Header -->
+    <header class="glass-header liquid-glass">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 36 36" fill="none">
+            <path d="M18 3v30M5 10.5l26 15M31 10.5l-26 15" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+            <circle cx="18" cy="18" r="5" fill="currentColor" fill-opacity="0.22" stroke="currentColor" stroke-width="1.8"/>
+            <path d="M18 7l-2.5 2.5M18 7l2.5 2.5M18 29l-2.5-2.5M18 29l2.5-2.5M8.5 12.5l3.2.8M8.5 12.5l-.8 3.2M27.5 23.5l-3.2-.8M27.5 23.5l.8-3.2M27.5 12.5l-.8 3.2M27.5 12.5l-3.2.8M8.5 23.5l.8-3.2M8.5 23.5l3.2-.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1>FrostVoice</h1>
+          <span class="brand-sub">Real-Time Neural Transcript</span>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <div class="status-pill liquid-pill" id="statusPill" role="status" aria-live="polite">
+          <span class="status-dot"></span>
+          <span id="statusText">Ready</span>
+        </div>
+
+        <button class="icon-btn liquid-pill" id="snowToggleBtn" title="Toggle Snowfall" aria-label="Toggle Snowfall" aria-pressed="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2v20M2 12h20M4.93 4.93l14.14 14.14M19.07 4.93L4.93 19.07"/>
+          </svg>
+        </button>
+
+        <button class="icon-btn liquid-pill" id="themeToggleBtn" title="Switch Glacier / Alpine Frost theme" aria-label="Switch theme">
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+        </button>
+
+        <button class="icon-btn liquid-pill" id="historyBtn" title="Saved Sessions" aria-label="Open saved sessions">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/>
+            <path d="M3 3v5h5"/>
+            <path d="M12 7v5l3 2"/>
+          </svg>
+        </button>
+
+        <button class="icon-btn liquid-pill" id="settingsBtn" title="Accuracy &amp; API Settings" aria-label="Open settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Browser Compatibility Banner (shown only if unsupported) -->
+    <div class="notice-banner liquid-glass hidden" id="compatBanner" role="alert">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>
+        <line x1="12" y1="9" x2="12" y2="13"/>
+        <line x1="12" y1="17" x2="12.01" y2="17"/>
+      </svg>
+      <div>
+        <strong>Live browser speech recognition isn't available in this browser.</strong>
+        Use <strong>Google Chrome</strong>, <strong>Microsoft Edge</strong>, or <strong>Safari</strong> for instant real-time mic transcription — or upload an audio file with a Whisper API key in Settings.
+      </div>
+    </div>
+
+    <!-- Main Workspace Grid -->
+    <main class="workspace">
+      <!-- Left Control Deck -->
+      <section class="control-deck liquid-glass" aria-label="Recording Controls">
+        <div class="deck-header">
+          <span class="eyebrow">Capture Studio</span>
+          <div class="mode-switch liquid-inset" role="tablist" aria-label="Input Source">
+            <button class="mode-tab active" data-mode="mic" role="tab" aria-selected="true" id="tabMic">Live Mic</button>
+            <button class="mode-tab" data-mode="file" role="tab" aria-selected="false" id="tabFile">Audio File</button>
+          </div>
+        </div>
+
+        <!-- Live Mic Panel -->
+        <div class="input-panel" id="micPanel">
+          <div class="visualizer-frame liquid-inset">
+            <canvas id="waveCanvas"></canvas>
+            <div class="viz-overlay">
+              <span class="timer" id="sessionTimer">00:00:00</span>
+              <span class="mic-level-label" id="micLevelLabel">Standby</span>
+            </div>
+          </div>
+
+          <div class="record-core">
+            <button class="record-orb" id="recordBtn" aria-label="Start real-time transcription">
+              <span class="orb-ring ring-1"></span>
+              <span class="orb-ring ring-2"></span>
+              <span class="orb-surface">
+                <svg class="icon-mic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                  <line x1="12" y1="19" x2="12" y2="23"/>
+                  <line x1="8" y1="23" x2="16" y2="23"/>
+                </svg>
+                <svg class="icon-stop" viewBox="0 0 24 24" fill="currentColor">
+                  <rect x="6" y="6" width="12" height="12" rx="3"/>
+                </svg>
+              </span>
+            </button>
+            <div class="record-caption">
+              <strong id="recordTitle">Tap to Start Listening</strong>
+              <span id="recordHint">Shortcut: <kbd>Space</kbd> when not typing</span>
+            </div>
+          </div>
+
+          <div class="quick-controls">
+            <button class="glass-btn secondary" id="pauseBtn" disabled>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="6" y="4" width="4" height="16" rx="1"/>
+                <rect x="14" y="4" width="4" height="16" rx="1"/>
+              </svg>
+              <span>Pause</span>
+            </button>
+            <button class="glass-btn secondary" id="saveSessionBtn" disabled>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/>
+                <polyline points="17 21 17 13 7 13 7 21"/>
+                <polyline points="7 3 7 8 15 8"/>
+              </svg>
+              <span>Save</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Audio File Panel -->
+        <div class="input-panel hidden" id="filePanel">
+          <div class="dropzone liquid-inset" id="dropzone" tabindex="0" role="button" aria-label="Upload audio file">
+            <input type="file" id="audioFileInput" accept="audio/*,video/webm,video/mp4" hidden />
+            <div class="dropzone-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="17 8 12 3 7 8"/>
+                <line x1="12" y1="3" x2="12" y2="15"/>
+              </svg>
+            </div>
+            <strong>Drop an audio file here</strong>
+            <span>MP3, WAV, M4A, OGG, or WebM</span>
+            <span class="file-name hidden" id="selectedFileName"></span>
+          </div>
+
+          <audio id="audioPlayer" controls class="glass-audio hidden"></audio>
+
+          <button class="glass-btn primary full-width" id="transcribeFileBtn" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z"/>
+            </svg>
+            <span>Transcribe with Whisper API</span>
+          </button>
+
+          <p class="panel-note">
+            For near-100% file transcription, add your OpenAI Whisper API key in
+            <button class="inline-link" id="openSettingsFromFile">Settings</button>.
+            Your key stays strictly in your browser's local storage.
+          </p>
+        </div>
+
+        <!-- Language & Accuracy Controls -->
+        <div class="settings-stack">
+          <div class="field-group">
+            <label for="langSelect">Recognition Language</label>
+            <div class="select-wrap liquid-inset">
+              <select id="langSelect">
+                <option value="en-IN">English (India)</option>
+                <option value="en-US">English (United States)</option>
+                <option value="en-GB">English (United Kingdom)</option>
+                <option value="hi-IN">हिन्दी — Hindi</option>
+                <option value="gu-IN">ગુજરાતી — Gujarati</option>
+                <option value="mr-IN">मराठी — Marathi</option>
+                <option value="ta-IN">தமிழ் — Tamil</option>
+                <option value="te-IN">తెలుగు — Telugu</option>
+                <option value="bn-IN">বাংলা — Bengali</option>
+                <option value="es-ES">Español — Spanish</option>
+                <option value="fr-FR">Français — French</option>
+                <option value="de-DE">Deutsch — German</option>
+                <option value="pt-BR">Português — Portuguese</option>
+                <option value="it-IT">Italiano — Italian</option>
+                <option value="ja-JP">日本語 — Japanese</option>
+                <option value="ko-KR">한국어 — Korean</option>
+                <option value="zh-CN">中文 — Chinese (Simplified)</option>
+                <option value="ar-SA">العربية — Arabic</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="toggles-grid">
+            <label class="toggle-chip liquid-inset">
+              <input type="checkbox" id="autoPunctToggle" checked />
+              <span class="chip-track"></span>
+              <span class="chip-label">Auto Punctuation</span>
+            </label>
+            <label class="toggle-chip liquid-inset">
+              <input type="checkbox" id="fillerToggle" />
+              <span class="chip-track"></span>
+              <span class="chip-label">Strip Fillers</span>
+            </label>
+            <label class="toggle-chip liquid-inset">
+              <input type="checkbox" id="timestampsToggle" checked />
+              <span class="chip-track"></span>
+              <span class="chip-label">Timestamps</span>
+            </label>
+            <label class="toggle-chip liquid-inset">
+              <input type="checkbox" id="autoScrollToggle" checked />
+              <span class="chip-track"></span>
+              <span class="chip-label">Auto-Scroll</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Live Metrics -->
+        <div class="metrics-bar">
+          <div class="metric-card liquid-inset">
+            <span class="metric-value" id="wordCount">0</span>
+            <span class="metric-label">Words</span>
+          </div>
+          <div class="metric-card liquid-inset">
+            <span class="metric-value" id="wpmCount">0</span>
+            <span class="metric-label">WPM</span>
+          </div>
+          <div class="metric-card liquid-inset">
+            <span class="metric-value" id="confidenceScore">—</span>
+            <span class="metric-label">Confidence</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Transcript Stage -->
+      <section class="transcript-stage liquid-glass" aria-label="Live Transcript">
+        <div class="stage-toolbar">
+          <div class="search-box liquid-inset">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"/>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+            </svg>
+            <input type="search" id="searchInput" placeholder="Search transcript..." aria-label="Search transcript" />
+            <span class="search-count hidden" id="searchCount">0</span>
+          </div>
+
+          <div class="toolbar-actions">
+            <button class="glass-btn compact" id="copyBtn" title="Copy transcript">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="9" y="9" width="13" height="13" rx="2"/>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+              </svg>
+              <span>Copy</span>
+            </button>
+
+            <div class="export-menu-wrap">
+              <button class="glass-btn compact primary" id="exportBtn" aria-haspopup="menu" aria-expanded="false">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                  <polyline points="7 10 12 15 17 10"/>
+                  <line x1="12" y1="15" x2="12" y2="3"/>
+                </svg>
+                <span>Export</span>
+              </button>
+              <div class="dropdown-menu liquid-glass hidden" id="exportMenu" role="menu">
+                <button role="menuitem" data-export="txt">Plain Text (.txt)</button>
+                <button role="menuitem" data-export="srt">Subtitles (.srt)</button>
+                <button role="menuitem" data-export="vtt">WebVTT (.vtt)</button>
+                <button role="menuitem" data-export="json">Structured Data (.json)</button>
+              </div>
+            </div>
+
+            <button class="glass-btn compact danger" id="clearBtn" title="Clear transcript">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="3 6 5 6 21 6"/>
+                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+                <path d="M10 11v6M14 11v6"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Transcript Body -->
+        <div class="transcript-scroll" id="transcriptScroll">
+          <div class="empty-state" id="emptyState">
+            <div class="empty-crystal" aria-hidden="true">
+              <svg viewBox="0 0 64 64" fill="none">
+                <path d="M32 6v52M9.5 19l45 26M54.5 19l-45 26" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-opacity="0.7"/>
+                <circle cx="32" cy="32" r="10" stroke="currentColor" stroke-width="2" fill="currentColor" fill-opacity="0.1"/>
+                <circle cx="32" cy="32" r="3.5" fill="currentColor"/>
+              </svg>
+            </div>
+            <h2>Crystal-clear words, instantly.</h2>
+            <p>
+              Tap the glowing frost orb to start real-time speech transcription.
+              Click any finalized line to edit it, or switch alternatives for precision accuracy.
+            </p>
+            <div class="feature-chips">
+              <span class="mini-chip">Multi-Language</span>
+              <span class="mini-chip">Confidence Scoring</span>
+              <span class="mini-chip">Click-to-Edit</span>
+              <span class="mini-chip">TXT · SRT · VTT · JSON</span>
+            </div>
+          </div>
+
+          <div class="segments-list" id="segmentsList"></div>
+
+          <!-- Live Interim Preview -->
+          <div class="interim-card hidden" id="interimCard" aria-live="polite">
+            <div class="interim-meta">
+              <span class="live-wave"><span></span><span></span><span></span></span>
+              <span>Listening live...</span>
+            </div>
+            <p class="interim-text" id="interimText"></p>
+          </div>
+        </div>
+
+        <!-- Stage Footer Strip -->
+        <div class="stage-footer">
+          <span class="accuracy-tip">
+            <strong>Accuracy Tip:</strong> Click any line to refine words or choose alternate predictions. No engine is 100% error-free in noisy rooms — quiet mic input + custom vocabulary gives the highest accuracy.
+          </span>
+          <span class="char-counter" id="charCount">0 chars</span>
+        </div>
+      </section>
+    </main>
+
+    <!-- Prominent Developer Credit Footer -->
+    <footer class="app-footer liquid-glass">
+      <div class="footer-left">
+        <span class="snowflake-glyph" aria-hidden="true">❄</span>
+        <span>FrostVoice Studio · Pure Liquid Glass Winter Edition</span>
+      </div>
+      <div class="developer-badge">
+        <span class="dev-label">Developed by</span>
+        <strong class="dev-name">Vignesh Parmar</strong>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop hidden" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="modal-card liquid-glass">
+      <div class="modal-header">
+        <div>
+          <span class="eyebrow">Precision Engine</span>
+          <h2 id="settingsTitle">Accuracy &amp; API Settings</h2>
+        </div>
+        <button class="icon-btn liquid-pill" data-close="settingsModal" aria-label="Close settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <div class="field-group">
+          <label for="apiKeyInput">OpenAI API Key (Optional — for Whisper Audio File Transcription)</label>
+          <input type="password" id="apiKeyInput" class="glass-input liquid-inset" placeholder="sk-..." autocomplete="off" />
+          <small class="field-hint">Stored locally in your browser only. Leave blank to use free real-time browser speech recognition.</small>
+        </div>
+
+        <div class="field-group">
+          <label for="whisperModelSelect">Whisper Model</label>
+          <div class="select-wrap liquid-inset">
+            <select id="whisperModelSelect">
+              <option value="whisper-1">whisper-1 (Balanced)</option>
+              <option value="gpt-4o-transcribe">gpt-4o-transcribe (Highest Accuracy)</option>
+              <option value="gpt-4o-mini-transcribe">gpt-4o-mini-transcribe (Fast)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="vocabInput">Custom Vocabulary / Auto-Replace</label>
+          <textarea id="vocabInput" rows="4" class="glass-input liquid-inset" placeholder="One rule per line:&#10;vignesh farmer => Vignesh Parmar&#10;frost voice => FrostVoice"></textarea>
+          <small class="field-hint">Automatically fixes commonly misheard names, brands, or technical terms in real time using <code>heard =&gt; correct</code> format.</small>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button class="glass-btn secondary" data-close="settingsModal">Cancel</button>
+        <button class="glass-btn primary" id="saveSettingsBtn">Save Settings</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- History Drawer Modal -->
+  <div class="modal-backdrop hidden" id="historyModal" role="dialog" aria-modal="true" aria-labelledby="historyTitle">
+    <div class="modal-card liquid-glass wide">
+      <div class="modal-header">
+        <div>
+          <span class="eyebrow">Archive</span>
+          <h2 id="historyTitle">Saved Sessions</h2>
+        </div>
+        <button class="icon-btn liquid-pill" data-close="historyModal" aria-label="Close history">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-body" id="historyList">
+        <p class="empty-history">No saved sessions yet. Record a transcript and hit Save.</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="toast liquid-glass hidden" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
