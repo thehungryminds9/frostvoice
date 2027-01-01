@@ -118,7 +118,7 @@ export default function FrostVoiceStudio() {
   // Default: Professional Porcelain Light theme + Continuous Single Paragraph view
   const [theme, setTheme] = useState<'pearl' | 'midnight'>('pearl');
   const [viewMode, setViewMode] = useState<'paragraph' | 'lines'>('paragraph');
-  const [mode, setMode] = useState<'mic' | 'file'>('mic');
+  const [mode, setMode] = useState<'mic' | 'file' | 'tinyasr'>('mic');
   const [speechSupported, setSpeechSupported] = useState(true);
   const [statusKind, setStatusKind] = useState<'' | 'listening' | 'paused' | 'processing' | 'error'>('');
   const [statusLabel, setStatusLabel] = useState('Ready');
@@ -1360,6 +1360,14 @@ export default function FrostVoiceStudio() {
               >
                 Audio File
               </button>
+              <button
+                role="tab"
+                aria-selected={mode === 'tinyasr'}
+                className={`seg-tab ${mode === 'tinyasr' ? 'active' : ''}`}
+                onClick={() => setMode('tinyasr')}
+              >
+                TinyASR
+              </button>
             </div>
           </div>
 
@@ -1409,7 +1417,7 @@ export default function FrostVoiceStudio() {
                 </button>
               </div>
             </div>
-          ) : (
+          ) : mode === 'file' ? (
             <div className="input-panel">
               <div
                 className={`dropzone ${isDragging ? 'dragover' : ''}`}
@@ -1478,7 +1486,40 @@ export default function FrostVoiceStudio() {
                 .
               </p>
             </div>
-          )}
+          ) : mode === 'tinyasr' ? (
+            <div className="input-panel">
+              <p className="panel-note" style={{ textAlign: 'left' }}>
+                <strong>Telegram TinyASR (Offline · $0 · No Key)</strong> runs right here in WebAssembly using ~35 MB
+                language packs from Hugging Face.
+              </p>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+                <a
+                  href="https://dkaraush.github.io/tinyasr/web/"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn compact primary"
+                >
+                  Open Fullscreen
+                </a>
+                <a
+                  href="https://huggingface.co/TelegramMessenger/TinyASR"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn compact"
+                >
+                  Model Packs
+                </a>
+              </div>
+              {activeTinyAsrPack && (
+                <p className="panel-note" style={{ textAlign: 'left' }}>
+                  Current language pack:{' '}
+                  <a href={activeTinyAsrPack.model} target="_blank" rel="noreferrer" className="inline-link">
+                    {activeTinyAsrPack.model.split('/').pop()}
+                  </a>
+                </p>
+              )}
+            </div>
+          ) : null}
 
           <div className="settings-stack">
             <div className="field-group">
@@ -1540,6 +1581,36 @@ export default function FrostVoiceStudio() {
 
         {/* Right Transcript Stage */}
         <section className="transcript-stage card" aria-label="Transcript">
+          {mode === 'tinyasr' ? (
+            <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: '540px' }}>
+              <div className="stage-toolbar">
+                <strong style={{ fontSize: '0.9rem' }}>Telegram TinyASR — Offline WebAssembly Engine</strong>
+                <a
+                  href="https://dkaraush.github.io/tinyasr/web/"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn compact"
+                >
+                  Open in New Tab
+                </a>
+              </div>
+              <iframe
+                src="https://dkaraush.github.io/tinyasr/web/"
+                title="Telegram TinyASR Offline Speech Recognition"
+                allow="microphone; clipboard-write"
+                style={{
+                  flex: 1,
+                  width: '100%',
+                  minHeight: '500px',
+                  border: 'none',
+                  borderBottomLeftRadius: '20px',
+                  borderBottomRightRadius: '20px',
+                  background: '#ffffff',
+                }}
+              />
+            </div>
+          ) : (
+            <>
           <div className="stage-toolbar">
             <div className="search-box inset">
               <Search size={15} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
@@ -1733,6 +1804,8 @@ export default function FrostVoiceStudio() {
             </span>
             <span className="char-counter">{stats.chars} chars</span>
           </div>
+            </>
+          )}
         </section>
       </main>
 
@@ -1811,7 +1884,7 @@ export default function FrostVoiceStudio() {
                   </div>
                   <p className="field-hint">
                     Open-source (Apache 2.0) 60M-param INT4 speech model by Telegram — runs completely offline in WebAssembly
-                    (no API key, \$0 cost).
+                    (no API key, $0 cost).
                   </p>
                   {activeTinyAsrPack && (
                     <div className="field-hint" style={{ color: 'var(--text-primary)' }}>
