@@ -32,6 +32,13 @@ import {
   stripFillerTokens,
   type TranscriptStats,
 } from '@/lib/dsa';
+import {
+  TinyAsrEngine,
+  joinTinyAsrWords,
+  resampleTo16k,
+  type TinyAsrEvent,
+  type TinyAsrPack,
+} from '@/lib/tinyasr';
 import type {
   AppSettings,
   SavedSession,
@@ -41,7 +48,7 @@ import type {
 } from '@/types/transcript';
 
 const STORAGE_KEYS = {
-  settings: 'frostvoice_settings_v3',
+  settings: 'frostvoice_settings_v4',
   sessions: 'frostvoice_sessions_v3',
   theme: 'frostvoice_theme_v3',
   viewMode: 'frostvoice_view_v3',
@@ -69,7 +76,7 @@ const LANGUAGES = [
 ];
 
 const DEFAULT_SETTINGS: AppSettings = {
-  provider: 'browser',
+  provider: 'tinyasr',
   groqApiKey: '',
   apiKey: '',
   whisperModel: 'whisper-large-v3-turbo',
@@ -118,7 +125,7 @@ export default function FrostVoiceStudio() {
   // Default: Professional Porcelain Light theme + Continuous Single Paragraph view
   const [theme, setTheme] = useState<'pearl' | 'midnight'>('pearl');
   const [viewMode, setViewMode] = useState<'paragraph' | 'lines'>('paragraph');
-  const [mode, setMode] = useState<'mic' | 'file' | 'tinyasr'>('mic');
+  const [mode, setMode] = useState<'mic' | 'file'>('mic');
   const [speechSupported, setSpeechSupported] = useState(true);
   const [statusKind, setStatusKind] = useState<'' | 'listening' | 'paused' | 'processing' | 'error'>('');
   const [statusLabel, setStatusLabel] = useState('Ready');
@@ -155,8 +162,10 @@ export default function FrostVoiceStudio() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [draftSettings, setDraftSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [sessions, setSessions] = useState<SavedSession[]>([]);
-  const [tinyAsrPacks, setTinyAsrPacks] = useState<Array<{ languages: string[]; model: string; version: number }>>([]);
+  const [tinyAsrPacks, setTinyAsrPacks] = useState<TinyAsrPack[]>([]);
   const [tinyAsrLoading, setTinyAsrLoading] = useState(false);
+  const [tinyAsrProgress, setTinyAsrProgress] = useState<number | null>(null);
+  const [tinyAsrStatus, setTinyAsrStatus] = useState<string>('');
 
   // Refs & DSA structures
   const waveCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -189,6 +198,10 @@ export default function FrostVoiceStudio() {
   const chunkSeqRef = useRef(0);
   const nextCommitSeqRef = useRef(0);
   const completedChunksRef = useRef<Map<number, string>>(new Map());
+  const tinyAsrEngineRef = useRef<TinyAsrEngine | null>(null);
+  const tinyAsrCtxRef = useRef<AudioContext | null>(null);
+  const tinyAsrProcRef = useRef<ScriptProcessorNode | null>(null);
+  const tinyAsrStreamRef = useRef<MediaStream | null>(null);
 
   useEffect(() => {
     const ua = navigator.userAgent || '';
@@ -669,15 +682,132 @@ export default function FrostVoiceStudio() {
     runCycle();
   }, [transcribeLiveChunk, showToast]);
 
+  const stopTinyAsrMic = useCallback(() => {
+    try {
+      tinyAsrProcRef.current?.disconnect();
+    } catch {
+      // Ignore
+    }
+    tinyAsrProcRef.current = null;
+    tinyAsrStreamRef.current?.getTracks().forEach((t) => t.stop());
+    tinyAsrStreamRef.current = null;
+    tinyAsrCtxRef.current?.close().catch(() => {});
+    tinyAsrCtxRef.current = null;
+    tinyAsrEngineRef.current?.stopSession();
+  }, []);
+
+  const handleTinyAsrEvents = useCallback(
+    (events: TinyAsrEvent[]) => {
+      for (const ev of events) {
+        if (ev.type === 'commit') {
+          const text = joinTinyAsrWords(ev.words);
+          if (text) {
+            const nowSec = getCurrentElapsedSec();
+            const prevSegs = segmentsRef.current;
+            const prevEnd = prevSegs.length > 0 ? prevSegs[prevSegs.length - 1].endSec : 0;
+            appendSegment({
+              id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              text,
+              startSec: Math.max(prevEnd, Math.max(0, nowSec - 2)),
+              endSec: nowSec,
+              confidence: 0.96,
+              alternatives: [text],
+            });
+          }
+          setInterimText('');
+        } else if (ev.type === 'partial') {
+          const openText = joinTinyAsrWords(ev.open);
+          const tailText = joinTinyAsrWords(ev.tail);
+          const combined = [openText, tailText].filter(Boolean).join(' ').trim();
+          setInterimText(combined);
+        } else if (ev.type === 'replace') {
+          const fullText = joinTinyAsrWords(ev.words);
+          if (fullText) {
+            const nowSec = getCurrentElapsedSec();
+            const next: TranscriptSegment[] = [
+              {
+                id: `${Date.now()}_rep`,
+                text: fullText,
+                startSec: 0,
+                endSec: nowSec,
+                confidence: 0.97,
+                alternatives: [fullText],
+              },
+            ];
+            setSegments(next);
+            setStats(computeStatsFromSegments(next));
+          }
+          setInterimText('');
+        }
+      }
+    },
+    [appendSegment, getCurrentElapsedSec]
+  );
+
+  const ensureTinyAsrEngine = useCallback(async () => {
+    let packs = tinyAsrPacks;
+    if (packs.length === 0) {
+      setTinyAsrStatus('Fetching language pack catalog…');
+      const res = await fetch('/api/tinyasr-models');
+      const data = await res.json();
+      if (!res.ok || !Array.isArray(data.packs)) {
+        throw new Error(data?.error || 'Could not load TinyASR catalog');
+      }
+      packs = data.packs as TinyAsrPack[];
+      setTinyAsrPacks(packs);
+    }
+
+    const baseLang = language.split('-')[0].toLowerCase();
+    const pack =
+      packs.find((p) => p.languages.some((l) => l.split('-')[0].toLowerCase() === baseLang)) ||
+      packs.find((p) => p.languages.includes('en'));
+    if (!pack) throw new Error(`No TinyASR pack found for "${language}"`);
+
+    const resolvedLang =
+      pack.languages.find((l) => l.split('-')[0].toLowerCase() === baseLang) || pack.languages[0];
+
+    if (!tinyAsrEngineRef.current) {
+      tinyAsrEngineRef.current = new TinyAsrEngine({
+        onEvents: handleTinyAsrEvents,
+        onError: (msg) => {
+          setStatusKind('error');
+          setStatusLabel('Error');
+          setTinyAsrProgress(null);
+          setTinyAsrStatus('');
+          showToast(msg);
+        },
+        onStatus: (msg) => {
+          setTinyAsrStatus(msg);
+          setStatusLabel(msg.length > 18 ? 'Loading…' : msg);
+        },
+        onProgress: (pct) => setTinyAsrProgress(pct),
+        onFileDone: () => {
+          setIsTranscribingFile(false);
+          setStatusKind('');
+          setStatusLabel('Ready');
+          setTinyAsrStatus('');
+          showToast('Offline TinyASR transcription complete');
+        },
+      });
+    }
+
+    await tinyAsrEngineRef.current.ensureReady(pack);
+    setTinyAsrStatus('');
+    return { engine: tinyAsrEngineRef.current, pack, resolvedLang };
+  }, [tinyAsrPacks, language, handleTinyAsrEvents, showToast]);
+
   const stopRecording = useCallback(() => {
     shouldKeepListeningRef.current = false;
     isRecordingRef.current = false;
     isPausedRef.current = false;
     flushInterim();
     stopCloudRecording();
+    stopTinyAsrMic();
     setIsRecording(false);
     setIsPaused(false);
     lastFinalKeyRef.current = '';
+    setTinyAsrProgress(null);
+    setTinyAsrStatus('');
     if (restartTimerRef.current) {
       clearTimeout(restartTimerRef.current);
       restartTimerRef.current = null;
@@ -703,7 +833,7 @@ export default function FrostVoiceStudio() {
     setMicLevelLabel('Standby');
     setStatusKind('');
     setStatusLabel('Ready');
-  }, [flushInterim, stopCloudRecording, pauseTimer, stopAudioVisualizer]);
+  }, [flushInterim, stopCloudRecording, stopTinyAsrMic, pauseTimer, stopAudioVisualizer]);
 
   useEffect(() => {
     stopRecordingRef.current = stopRecording;
@@ -850,11 +980,62 @@ export default function FrostVoiceStudio() {
     return tinyAsrPacks.find((p) => p.languages.some((l) => l.split('-')[0].toLowerCase() === base)) || null;
   }, [tinyAsrPacks, language]);
 
+  const startTinyAsrLive = useCallback(async () => {
+    try {
+      setStatusKind('processing');
+      setStatusLabel('Loading Model');
+      const { engine, pack, resolvedLang } = await ensureTinyAsrEngine();
+      if (!shouldKeepListeningRef.current) return;
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      tinyAsrStreamRef.current = stream;
+
+      const AudioCtx =
+        window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
+      tinyAsrCtxRef.current = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      tinyAsrProcRef.current = processor;
+
+      engine.startSession(pack, resolvedLang);
+      setStatusKind('listening');
+      setStatusLabel('TinyASR Live');
+
+      processor.onaudioprocess = (e) => {
+        if (!shouldKeepListeningRef.current || isPausedRef.current) return;
+        const input = e.inputBuffer.getChannelData(0);
+        const pcm16k = resampleTo16k(input, ctx.sampleRate);
+        engine.pushAudio(pcm16k);
+      };
+
+      source.connect(processor);
+      processor.connect(ctx.destination);
+    } catch (err) {
+      stopRecordingRef.current?.();
+      setStatusKind('error');
+      setStatusLabel('Error');
+      showToast(err instanceof Error ? err.message : 'Failed to start TinyASR');
+    }
+  }, [ensureTinyAsrEngine, showToast]);
+
   const startRecording = useCallback(() => {
     if (settings.provider === 'tinyasr') {
-      showToast('TinyASR WASM runs in the official offline demo — opening link in Settings.');
-      setDraftSettings(settings);
-      setSettingsOpen(true);
+      shouldKeepListeningRef.current = true;
+      isRecordingRef.current = true;
+      isPausedRef.current = false;
+      setIsRecording(true);
+      setIsPaused(false);
+      startTimer();
+      startMobileAmbientWave();
+      void startTinyAsrLive();
       return;
     }
 
@@ -904,6 +1085,19 @@ export default function FrostVoiceStudio() {
     const nextPaused = !isPaused;
     setIsPaused(nextPaused);
     isPausedRef.current = nextPaused;
+
+    if (settings.provider === 'tinyasr') {
+      if (nextPaused) {
+        pauseTimer();
+        setStatusKind('paused');
+        setStatusLabel('Paused');
+      } else {
+        startTimer();
+        setStatusKind('listening');
+        setStatusLabel('TinyASR Live');
+      }
+      return;
+    }
 
     if (nextPaused) {
       if (restartTimerRef.current) {
@@ -1038,6 +1232,28 @@ export default function FrostVoiceStudio() {
     setIsTranscribingFile(true);
     setStatusKind('processing');
     setStatusLabel('Transcribing');
+
+    if (settings.provider === 'tinyasr') {
+      try {
+        const { engine, pack, resolvedLang } = await ensureTinyAsrEngine();
+        const arrayBuf = await selectedFile.arrayBuffer();
+        const AudioCtx =
+          window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const ctx = new AudioCtx();
+        const decoded = await ctx.decodeAudioData(arrayBuf);
+        const mono = decoded.getChannelData(0);
+        const pcm16k = resampleTo16k(mono, decoded.sampleRate);
+        ctx.close().catch(() => {});
+        replaceSegments([]);
+        engine.transcribeFile(pack, resolvedLang, pcm16k);
+      } catch (err) {
+        setIsTranscribingFile(false);
+        setStatusKind('error');
+        setStatusLabel('Failed');
+        showToast(err instanceof Error ? err.message : 'TinyASR file error');
+      }
+      return;
+    }
 
     try {
       const formData = new FormData();
@@ -1360,14 +1576,6 @@ export default function FrostVoiceStudio() {
               >
                 Audio File
               </button>
-              <button
-                role="tab"
-                aria-selected={mode === 'tinyasr'}
-                className={`seg-tab ${mode === 'tinyasr' ? 'active' : ''}`}
-                onClick={() => setMode('tinyasr')}
-              >
-                TinyASR
-              </button>
             </div>
           </div>
 
@@ -1416,8 +1624,29 @@ export default function FrostVoiceStudio() {
                   <span>Save</span>
                 </button>
               </div>
+
+              {(tinyAsrStatus || tinyAsrProgress !== null) && (
+                <div className="inset" style={{ padding: '8px 12px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.74rem', color: 'var(--text-secondary)' }}>
+                    <span>{tinyAsrStatus || 'Working…'}</span>
+                    {tinyAsrProgress !== null && <strong>{tinyAsrProgress}%</strong>}
+                  </div>
+                  {tinyAsrProgress !== null && (
+                    <div style={{ height: '5px', borderRadius: '99px', background: 'var(--border)', overflow: 'hidden' }}>
+                      <div
+                        style={{
+                          height: '100%',
+                          width: `${tinyAsrProgress}%`,
+                          background: 'var(--accent)',
+                          transition: 'width 0.15s ease',
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
-          ) : mode === 'file' ? (
+          ) : (
             <div className="input-panel">
               <div
                 className={`dropzone ${isDragging ? 'dragover' : ''}`}
@@ -1486,40 +1715,7 @@ export default function FrostVoiceStudio() {
                 .
               </p>
             </div>
-          ) : mode === 'tinyasr' ? (
-            <div className="input-panel">
-              <p className="panel-note" style={{ textAlign: 'left' }}>
-                <strong>Telegram TinyASR (Offline · $0 · No Key)</strong> runs right here in WebAssembly using ~35 MB
-                language packs from Hugging Face.
-              </p>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
-                <a
-                  href="https://dkaraush.github.io/tinyasr/web/"
-                  target="_blank"
-                  rel="noreferrer"
-                  className="btn compact primary"
-                >
-                  Open Fullscreen
-                </a>
-                <a
-                  href="https://huggingface.co/TelegramMessenger/TinyASR"
-                  target="_blank"
-                  rel="noreferrer"
-                  className="btn compact"
-                >
-                  Model Packs
-                </a>
-              </div>
-              {activeTinyAsrPack && (
-                <p className="panel-note" style={{ textAlign: 'left' }}>
-                  Current language pack:{' '}
-                  <a href={activeTinyAsrPack.model} target="_blank" rel="noreferrer" className="inline-link">
-                    {activeTinyAsrPack.model.split('/').pop()}
-                  </a>
-                </p>
-              )}
-            </div>
-          ) : null}
+          )}
 
           <div className="settings-stack">
             <div className="field-group">
@@ -1581,36 +1777,6 @@ export default function FrostVoiceStudio() {
 
         {/* Right Transcript Stage */}
         <section className="transcript-stage card" aria-label="Transcript">
-          {mode === 'tinyasr' ? (
-            <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: '540px' }}>
-              <div className="stage-toolbar">
-                <strong style={{ fontSize: '0.9rem' }}>Telegram TinyASR — Offline WebAssembly Engine</strong>
-                <a
-                  href="https://dkaraush.github.io/tinyasr/web/"
-                  target="_blank"
-                  rel="noreferrer"
-                  className="btn compact"
-                >
-                  Open in New Tab
-                </a>
-              </div>
-              <iframe
-                src="https://dkaraush.github.io/tinyasr/web/"
-                title="Telegram TinyASR Offline Speech Recognition"
-                allow="microphone; clipboard-write"
-                style={{
-                  flex: 1,
-                  width: '100%',
-                  minHeight: '500px',
-                  border: 'none',
-                  borderBottomLeftRadius: '20px',
-                  borderBottomRightRadius: '20px',
-                  background: '#ffffff',
-                }}
-              />
-            </div>
-          ) : (
-            <>
           <div className="stage-toolbar">
             <div className="search-box inset">
               <Search size={15} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
@@ -1804,8 +1970,6 @@ export default function FrostVoiceStudio() {
             </span>
             <span className="char-counter">{stats.chars} chars</span>
           </div>
-            </>
-          )}
         </section>
       </main>
 
@@ -1861,9 +2025,9 @@ export default function FrostVoiceStudio() {
                       }));
                     }}
                   >
-                    <option value="browser">Browser Speech API (Free · Zero Setup)</option>
-                    <option value="groq">Groq Whisper Free (Best Accuracy · Android &amp; iOS)</option>
-                    <option value="tinyasr">Telegram TinyASR (Hugging Face · Offline ~35 MB Packs)</option>
+                    <option value="tinyasr">Telegram TinyASR (Native Offline · Free · No Key)</option>
+                    <option value="groq">Groq Whisper Free (Cloud · Ultra Fast)</option>
+                    <option value="browser">Browser Speech API (Instant · Zero Download)</option>
                     <option value="openai">OpenAI Whisper (Paid API Key)</option>
                   </select>
                 </div>
@@ -1883,41 +2047,15 @@ export default function FrostVoiceStudio() {
                     </span>
                   </div>
                   <p className="field-hint">
-                    Open-source (Apache 2.0) 60M-param INT4 speech model by Telegram — runs completely offline in WebAssembly
-                    (no API key, $0 cost).
+                    Runs <strong>directly inside FrostVoice</strong> via WebAssembly (no iframe, no redirect, no API
+                    key, $0 cost). Language pack downloads once (~35 MB) and caches offline in your browser.
                   </p>
                   {activeTinyAsrPack && (
                     <div className="field-hint" style={{ color: 'var(--text-primary)' }}>
-                      Pack for <strong>{language}</strong>:{' '}
-                      <a
-                        href={activeTinyAsrPack.model}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-link"
-                      >
-                        {activeTinyAsrPack.model.split('/').pop()}
-                      </a>{' '}
+                      Ready for <strong>{language}</strong>: <code>{activeTinyAsrPack.model.split('/').pop()}</code>{' '}
                       (v{activeTinyAsrPack.version})
                     </div>
                   )}
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: '2px' }}>
-                    <a
-                      href="https://dkaraush.github.io/tinyasr/web/"
-                      target="_blank"
-                      rel="noreferrer"
-                      className="btn compact primary"
-                    >
-                      Open TinyASR Web Demo
-                    </a>
-                    <a
-                      href="https://huggingface.co/TelegramMessenger/TinyASR"
-                      target="_blank"
-                      rel="noreferrer"
-                      className="btn compact"
-                    >
-                      Hugging Face Repo
-                    </a>
-                  </div>
                 </div>
               )}
 
