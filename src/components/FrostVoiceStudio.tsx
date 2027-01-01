@@ -155,6 +155,8 @@ export default function FrostVoiceStudio() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [draftSettings, setDraftSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [sessions, setSessions] = useState<SavedSession[]>([]);
+  const [tinyAsrPacks, setTinyAsrPacks] = useState<Array<{ languages: string[]; model: string; version: number }>>([]);
+  const [tinyAsrLoading, setTinyAsrLoading] = useState(false);
 
   // Refs & DSA structures
   const waveCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -827,7 +829,35 @@ export default function FrostVoiceStudio() {
     [language, refineText, getCurrentElapsedSec, appendSegment, flushInterim, stopRecording, showToast]
   );
 
+  // Fetch live Telegram TinyASR language packs from Hugging Face via our cached API route
+  useEffect(() => {
+    if (!settingsOpen && settings.provider !== 'tinyasr') return;
+    if (tinyAsrPacks.length > 0 || tinyAsrLoading) return;
+    setTinyAsrLoading(true);
+    fetch('/api/tinyasr-models')
+      .then((r) => r.json())
+      .then((data) => {
+        if (Array.isArray(data.packs)) setTinyAsrPacks(data.packs);
+      })
+      .catch(() => {
+        // Ignore network error silently
+      })
+      .finally(() => setTinyAsrLoading(false));
+  }, [settingsOpen, settings.provider, tinyAsrPacks.length, tinyAsrLoading]);
+
+  const activeTinyAsrPack = useMemo(() => {
+    const base = language.split('-')[0].toLowerCase();
+    return tinyAsrPacks.find((p) => p.languages.some((l) => l.split('-')[0].toLowerCase() === base)) || null;
+  }, [tinyAsrPacks, language]);
+
   const startRecording = useCallback(() => {
+    if (settings.provider === 'tinyasr') {
+      showToast('TinyASR WASM runs in the official offline demo — opening link in Settings.');
+      setDraftSettings(settings);
+      setSettingsOpen(true);
+      return;
+    }
+
     const useCloudLive = settings.provider === 'groq' || settings.provider === 'openai';
 
     if (!useCloudLive && !speechSupported) {
@@ -1760,6 +1790,7 @@ export default function FrostVoiceStudio() {
                   >
                     <option value="browser">Browser Speech API (Free · Zero Setup)</option>
                     <option value="groq">Groq Whisper Free (Best Accuracy · Android &amp; iOS)</option>
+                    <option value="tinyasr">Telegram TinyASR (Hugging Face · Offline ~35 MB Packs)</option>
                     <option value="openai">OpenAI Whisper (Paid API Key)</option>
                   </select>
                 </div>
@@ -1769,6 +1800,53 @@ export default function FrostVoiceStudio() {
                   card required).
                 </small>
               </div>
+
+              {draftSettings.provider === 'tinyasr' && (
+                <div className="inset" style={{ padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                    <strong style={{ fontSize: '0.84rem' }}>TelegramMessenger/TinyASR</strong>
+                    <span className="eyebrow" style={{ color: 'var(--accent)' }}>
+                      {tinyAsrLoading ? 'Loading…' : `${tinyAsrPacks.length || 37} packs`}
+                    </span>
+                  </div>
+                  <p className="field-hint">
+                    Open-source (Apache 2.0) 60M-param INT4 speech model by Telegram — runs completely offline in WebAssembly
+                    (no API key, \$0 cost).
+                  </p>
+                  {activeTinyAsrPack && (
+                    <div className="field-hint" style={{ color: 'var(--text-primary)' }}>
+                      Pack for <strong>{language}</strong>:{' '}
+                      <a
+                        href={activeTinyAsrPack.model}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-link"
+                      >
+                        {activeTinyAsrPack.model.split('/').pop()}
+                      </a>{' '}
+                      (v{activeTinyAsrPack.version})
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: '2px' }}>
+                    <a
+                      href="https://dkaraush.github.io/tinyasr/web/"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="btn compact primary"
+                    >
+                      Open TinyASR Web Demo
+                    </a>
+                    <a
+                      href="https://huggingface.co/TelegramMessenger/TinyASR"
+                      target="_blank"
+                      rel="noreferrer"
+                      className="btn compact"
+                    >
+                      Hugging Face Repo
+                    </a>
+                  </div>
+                </div>
+              )}
 
               <div className="field-group">
                 <label htmlFor="groqKeyInput">Groq API Key (Free Tier — Recommended)</label>
