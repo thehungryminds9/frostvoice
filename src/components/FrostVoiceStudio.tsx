@@ -1073,6 +1073,7 @@ export default function FrostVoiceStudio() {
     speechSupported,
     startTimer,
     startMobileAmbientWave,
+    startTinyAsrLive,
     startCloudChunkLoop,
     launchRecognition,
     startAudioVisualizer,
@@ -1698,21 +1699,27 @@ export default function FrostVoiceStudio() {
                 onClick={handleTranscribeFile}
               >
                 <Sparkles size={15} />
-                <span>{isTranscribingFile ? 'Transcribing…' : 'Transcribe via Whisper API'}</span>
+                <span>
+                  {isTranscribingFile
+                    ? 'Transcribing…'
+                    : settings.provider === 'tinyasr'
+                      ? 'Transcribe Offline (TinyASR)'
+                      : settings.provider === 'groq'
+                        ? 'Transcribe via Groq Whisper'
+                        : 'Transcribe via Whisper API'}
+                </span>
               </button>
 
               <p className="panel-note">
-                Add <code>OPENAI_API_KEY</code> in Vercel Env Vars or open{' '}
-                <button
-                  className="inline-link"
-                  onClick={() => {
-                    setDraftSettings(settings);
-                    setSettingsOpen(true);
-                  }}
-                >
-                  Settings
-                </button>
-                .
+                {settings.provider === 'tinyasr' ? (
+                  <>
+                    Runs <strong>100% locally offline</strong> using Telegram TinyASR WebAssembly — no API key needed.
+                  </>
+                ) : (
+                  <>
+                    Add <code>GROQ_API_KEY</code> or <code>OPENAI_API_KEY</code> in Settings.
+                  </>
+                )}
               </p>
             </div>
           )}
